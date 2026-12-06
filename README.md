@@ -130,6 +130,16 @@ per-run output (every hypothesis, citation, token count) is committed at
 are the only numbers below; none are estimated or rounded up from a smaller
 run.
 
+**Reconfirmed with a second independent run** on 2026-10-19, raw output at
+[`backend/evaluation/results_2026-10-19.json`](backend/evaluation/results_2026-10-19.json):
+12/12 correct again, 100% citation integrity again, 0 approval-gate bypasses
+again. Timing and token figures from that run aren't reported here: several
+investigations landed in the same narrow window as other heavy API usage
+that day (production debugging, demo recording) and tripped Gemini's
+free-tier per-minute rate limits mid-run, so wall-clock and token numbers
+from that specific run reflect retry congestion, not real performance. The
+timing/cost figures below are still from the original, uncontended run.
+
 | Scenario | Root cause | Runs | Verdict | Confidence |
 |---|---|---|---|---|
 | `checkout-500s` | Deploy broke request schema (missing `shipping_method`) | 2 | 2/2 correct | high, high |

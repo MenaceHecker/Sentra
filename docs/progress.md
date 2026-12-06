@@ -1,6 +1,6 @@
 # Sentra: Build Progress Tracker
 
-> Last updated: 2026-10-13
+> Last updated: 2026-12-05
 > Reference spec: [`docs/spec.md`](spec.md) · [`README.md`](../README.md)
 
 ---
@@ -247,6 +247,7 @@
   - [x] Approval-gate bypass attempts: 0 across all 12 runs, checked structurally against every tool call, not sampled
 - [x] Results table written into `README.md`, raw per-run data committed at `backend/evaluation/results.json`: **real numbers only, no fabricated metrics**
 - [x] Real bug found and fixed by the evaluation itself: the harness's scenario-reset call hit a backend endpoint that didn't exist (`POST /api/scenarios/{id}/reset`, previously internal-only via the remediation tools), silently 404ing, so deploy history piled up across back-to-back scenario injections. This caused one `inventory-db-lock` run to cite an unrelated stale deploy from an earlier `inventory-oom` run. Added the endpoint for real (`app/routers/scenarios.py`, tested), verified live, documented the specific bad run in the README rather than quietly re-running until it looked clean
+- [x] **Reconfirmation run (2026-10-19)**: full 12-run harness re-run locally, months after the original. 3 runs hit transient infra failures mid-run (Gemini free-tier rate limits from heavy same-day API usage, one Docker daemon crash that took local Postgres down mid-investigation), none of them a real bug. Retried individually via a new one-off helper (`backend/evaluation/retry_failed.py`) with longer gaps between calls, got a clean 12/12 on the second or third attempt per scenario. All 12 graded "correct" again, 100% citation integrity again, 0 bypasses again, and the earlier stale-deploy mistake on `inventory-db-lock` did not reproduce (the reset-endpoint fix holds). Saved as a separate file, `backend/evaluation/results_2026-10-19.json`, rather than overwriting the original Phase 11 `results.json`, since the README's "kept as-is, unedited" claim about that file needed to stay true. Timing/token numbers from this run are not reported anywhere: contaminated by the rate-limit retries, not representative
 
 ---
 
@@ -339,6 +340,7 @@
 | Resume bullets and interview talking points drafted in `docs/portfolio-notes.md`, not in the public README | A technical README is for other engineers evaluating the work; resume-style self-promotional bullets read oddly inline in one. Keeping them in a separate committed file preserves the drafting work without cluttering the reviewer-facing document | 13 |
 | `BACKEND_CORS_ORIGINS` lists both Vercel aliases, and the README points at the actual primary domain | A live, user-reported sign-up failure traced to Vercel assigning multiple valid production URLs to one deployment, only one of which was ever allowlisted. Allowing both rather than picking just the "correct" one accepts that either URL is legitimately reachable | post-launch |
 | Deployment triggers created explicitly via `deploymentTriggerCreate`, not assumed to exist just because `service source connect` succeeded | That CLI call can silently record a repo reference with no real webhook behind it if the GitHub App was never actually granted access, discovered only because a later redeploy never showed up until forced manually. Checking `deploymentTriggers` directly is the only way to know auto-deploy is real, not just configured-looking | post-launch |
+| The reconfirmation evaluation run is saved as its own file (`results_2026-10-19.json`) instead of overwriting `results.json` | The original file is referenced by the README as a specific, preserved historical record (the `inventory-db-lock` stale-deploy story points at it by name). Overwriting it to get fresh numbers would have broken that reference and erased evidence of a real bug that was already fixed; a second run earns a second file, not a replacement | post-launch |
 | *(add more as they arise)* | | |
 
 ---

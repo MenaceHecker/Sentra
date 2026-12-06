@@ -9,18 +9,21 @@
 
 > Sentra | Next.js, FastAPI, PostgreSQL/pgvector, LLM tool-calling (Gemini), Docker, Railway/Vercel/Supabase
 
-## Resume bullets (real measured numbers, from `backend/evaluation/results.json`)
+## Resume bullets (real measured numbers, from `backend/evaluation/results.json`
+and `results_2026-10-19.json`)
 
 - Built an AI incident-triage copilot that investigates simulated production
   incidents via autonomous read-only tool calls (logs, metrics, deploys,
   runbooks) and produces evidence-cited root-cause hypotheses, achieving
   100% root-cause accuracy and 100% citation integrity across a 6-scenario,
-  12-run evaluation benchmark against a real LLM.
+  12-run evaluation benchmark against a real LLM, reconfirmed in an
+  independent second run.
 - Designed a hard approval gate, enforced at the orchestration layer in
   code, not the prompt, so no side-effecting action (restart, rollback)
   executes without explicit human review; verified with 0 approval-gate
-  bypasses across every evaluation run and a dedicated prompt-injection
-  test, backed by a full, append-only, tamper-evident audit trail.
+  bypasses across 24 evaluation runs over two independent passes and a
+  dedicated prompt-injection test, backed by a full, append-only,
+  tamper-evident audit trail.
 - Shipped with 135 automated tests (121 backend, 14 simulated-system),
   CI across three services (backend, simulated system, frontend), and a
   publicly deployed demo (Vercel + Railway + Supabase) with real-time SSE
@@ -122,3 +125,41 @@ simulated; follow-up chat on an existing investigation; a larger,
 deliberately adversarial evaluation set to actually test confidence
 calibration, which the current 12-run sample can't (every run came back
 high-confidence and correct, no spread to calibrate against).
+
+## Recent production debugging (for "tell me about a bug you found" style questions)
+
+Two real incidents from after the initial deploy, both found by actually
+using the live system, not by re-reading code.
+
+**A live CORS failure a real user hit.** Sign-up on the production demo
+started failing with a CORS error in the browser console. The backend's
+allowed-origins config only listed one of Vercel's valid production URLs
+for the deployment; the user landed on a different one Vercel also serves
+the same app from. Fixing the CORS list was the easy part. Tracking down
+*why a routine config fix required a manual redeploy at all* surfaced the
+bigger issue: Railway's GitHub App had never actually been granted repo
+access, so `railway service source connect` had been silently recording a
+repo reference with no real webhook behind it since the first deploy.
+Every push to `main` since then had looked successful and done nothing;
+Vercel's auto-deploy had been working the whole time, so the gap was easy
+to miss. Confirmed it by querying Railway's `deploymentTriggers` directly
+(empty, despite the service "showing" a connected repo), fixed it by
+having the user grant real GitHub access and creating the triggers for
+real. The lesson: a dashboard or CLI reporting "connected" isn't evidence
+of a working webhook, check the thing that actually fires.
+
+**Rate-limit handling during a routine evaluation re-run.** Re-running the
+Phase 11 benchmark for fresh resume numbers hit Gemini's free-tier
+per-minute quota partway through (expected, given how much API traffic the
+same key had seen that day). Built a small retry helper for just the
+failed runs rather than redoing the full 12-run pass, then hit a second,
+unrelated failure: Docker itself crashed mid-retry, taking local Postgres
+down with it. That exposed a real bug in the retry helper, it only wrote
+results to disk once, at the very end, so the crash nearly discarded an
+already-successful retry that just hadn't been persisted yet. Fixed to
+save after every single attempt. Final dataset: 12/12 correct again, but
+its timing and token numbers were deliberately left out of the README,
+contaminated by the rate-limit congestion, not representative of real
+performance. Same principle as the original evaluation's honesty bar:
+a clean pass and a messy pass don't get blended into one number just
+because it would be convenient.
