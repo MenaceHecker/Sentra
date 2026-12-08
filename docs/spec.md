@@ -1,6 +1,6 @@
 # SENTRA
 ## AI INCIDENT COPILOT ("AI SRE")
-Complete Product Requirements, Technical Specification, and Phase-by-Phase Build Plan
+Complete Product Requirements, Technical Specifications, and Phase-by-Phase Build Plan
 
 VERSION: 1.0
 PURPOSE: Portfolio-quality, reviewable Applied AI product
