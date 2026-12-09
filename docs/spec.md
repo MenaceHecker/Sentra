@@ -12,7 +12,7 @@ PRIMARY TARGET: Forward Deployed Engineer / Applied AI Engineer / AI Platform / 
 
 Sentra is an AI copilot for on-call engineers. It ingests logs, metrics, alerts, and runbooks for a system, triages an incoming incident, proposes a likely root cause backed by evidence, and can take **read-only diagnostic actions** via tool calls (query logs, check service health, look up recent deploys). Any action with a side effect — restarting a service, rolling back a deploy, posting a status update — requires explicit human approval before it executes.
 
-The goal is NOT to build a real SRE platform or replace PagerDuty/Datadog.
+The goal is NOT exactly to build a real SRE platform or replace PagerDuty/Datadog.
 
 The goal is to build a polished, technically credible Applied AI product that demonstrates the actual job of a Forward Deployed / Applied AI engineer: wiring an LLM into a real, messy operational system and making its outputs *trustworthy* — grounded in evidence, safe by default, and auditable.
 
