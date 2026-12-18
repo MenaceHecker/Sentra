@@ -7,6 +7,7 @@ function and pointing get_provider() at it, no agent logic changes.
 Supported providers (LLM_PROVIDER env var):
   openai  uses the OpenAI chat-completions API with native tool-calling
   gemini  uses the Gemini API (google-genai) with native tool-calling
+  anthropic  uses the Claude Messages API with native tool-calling
 """
 
 from __future__ import annotations
@@ -52,6 +53,29 @@ class ProviderResponse:
     finish_reason: str = "stop"
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    # The fields below are only filled in by providers that report them (the
+    # Claude adapter today). Defaults keep the OpenAI and Gemini paths
+    # exactly as they were.
+    #
+    # provider/model: what actually answered, so the audit log records the
+    # real model rather than whatever the settings say.
+    provider: str | None = None
+    model: str | None = None
+    # usage_raw: the provider's usage object as reported, every category
+    # kept (cache reads, cache writes, anything new), because the benchmark
+    # prices them separately. usage_known is False when the provider sent no
+    # usage at all, so a missing count is never mistaken for zero.
+    usage_raw: dict[str, Any] | None = None
+    usage_known: bool = True
+    # True when usage was reported but an input category (a cache count) was
+    # missing, so prompt_tokens is a floor rather than an exact total.
+    usage_lower_bound: bool = False
+    # error_kind/error: set when the response is not a usable answer
+    # (refusal, truncation, empty, malformed tool arguments, unsupported
+    # stop reason). The orchestrator stops on these instead of treating the
+    # text as a final hypothesis.
+    error_kind: str | None = None
+    error: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +280,313 @@ def call_gemini(
 
 
 # ---------------------------------------------------------------------------
+# Claude (Anthropic Messages API) implementation
+# ---------------------------------------------------------------------------
+#
+# Same story as Gemini: the orchestrator keeps one OpenAI-shaped message list
+# and every call rebuilds the provider's own shape from it. For Claude that
+# means a separate `system` string, tool calls as `tool_use` blocks, and all
+# the tool results for one assistant turn grouped into a single user message
+# of `tool_result` blocks (Claude rejects them split across messages).
+#
+# Claude can put thinking or text blocks ahead of its tool calls, and the API
+# wants thinking blocks handed back untouched. The orchestrator's history has
+# no slot for those, so the assistant turn's full ordered content (thinking,
+# text and tool_use blocks, exactly as Claude sent them) rides along in the
+# first tool call's provider_metadata, which the orchestrator already carries
+# through untouched. Replay uses that, so block order is never rearranged.
+
+CLAUDE_PROVIDER = "anthropic"
+
+
+class ClaudeRequestError(ValueError):
+    """The conversation history can't be translated into a valid Claude request."""
+
+
+def _build_claude_tools(tool_schemas: list[dict]) -> list[dict]:
+    return [
+        {
+            "name": schema["name"],
+            "description": schema["description"],
+            "input_schema": schema["parameters"],
+        }
+        for schema in tool_schemas
+    ]
+
+
+def _parse_tool_arguments(raw: Any, tool_name: str) -> dict[str, Any]:
+    """Arguments from our history are a JSON string; anything else is a bug upstream."""
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ClaudeRequestError(f"Tool call {tool_name!r} in history has malformed JSON arguments") from exc
+    if not isinstance(parsed, dict):
+        raise ClaudeRequestError(f"Tool call {tool_name!r} in history has arguments that are not a JSON object")
+    return parsed
+
+
+def _replay_recorded_blocks(recorded: list[dict[str, Any]], tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Use the assistant turn exactly as Claude sent it, after checking it still matches the history.
+
+    The recorded tool_use blocks must be the same calls (ids, names and
+    arguments) as the history's tool_calls, and the history's arguments must
+    still parse. If someone edited the history, replaying stale
+    blocks would send Claude a conversation that never happened, so fail.
+    """
+    recorded_calls = [(b.get("id"), b.get("name"), b.get("input")) for b in recorded if b.get("type") == "tool_use"]
+    history_calls = [
+        (tc["id"], tc["function"]["name"], _parse_tool_arguments(tc["function"]["arguments"], tc["function"]["name"]))
+        for tc in tool_calls
+    ]
+    if recorded_calls != history_calls:
+        raise ClaudeRequestError("Recorded Claude content does not match the tool calls in the history")
+    return list(recorded)
+
+
+def _build_claude_messages(messages: list[dict]) -> tuple[str | None, list[dict[str, Any]]]:
+    """Turn our OpenAI-shaped history into (system, Claude messages).
+
+    Raises ClaudeRequestError rather than sending a request Claude would
+    reject, so a bad history fails loudly here instead of as a vague 400.
+    """
+    system_parts: list[str] = []
+    out: list[dict[str, Any]] = []
+    # tool_use ids from the last assistant turn that still need a result.
+    pending_ids: list[str] = []
+    result_blocks: list[dict[str, Any]] = []
+
+    def flush_results() -> None:
+        nonlocal result_blocks
+        if result_blocks:
+            out.append({"role": "user", "content": result_blocks})
+            result_blocks = []
+
+    for msg in messages:
+        role = msg["role"]
+
+        if role == "tool":
+            tool_call_id = msg["tool_call_id"]
+            if tool_call_id not in pending_ids:
+                raise ClaudeRequestError(f"Tool result {tool_call_id!r} has no matching tool call in the history")
+            pending_ids.remove(tool_call_id)
+            result_blocks.append(
+                {"type": "tool_result", "tool_use_id": tool_call_id, "content": msg.get("content") or ""}
+            )
+            continue
+
+        # Any non-tool message ends the run of tool results.
+        if pending_ids:
+            raise ClaudeRequestError(f"Tool calls {pending_ids!r} have no results before the next message")
+        flush_results()
+
+        if role == "system":
+            system_parts.append(msg["content"])
+        elif role == "user":
+            out.append({"role": "user", "content": msg["content"]})
+        elif role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            tool_calls = msg.get("tool_calls") or []
+            if tool_calls:
+                recorded = (tool_calls[0].get("provider_metadata") or {}).get("anthropic_content_blocks")
+                if recorded:
+                    blocks.extend(_replay_recorded_blocks(recorded, tool_calls))
+                else:
+                    if msg.get("content"):
+                        blocks.append({"type": "text", "text": msg["content"]})
+                    for tc in tool_calls:
+                        name = tc["function"]["name"]
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": tc["id"],
+                                "name": name,
+                                "input": _parse_tool_arguments(tc["function"]["arguments"], name),
+                            }
+                        )
+                pending_ids.extend(tc["id"] for tc in tool_calls)
+            else:
+                if not (msg.get("content") or "").strip():
+                    raise ClaudeRequestError("Assistant message in history is empty")
+                blocks.append({"type": "text", "text": msg["content"]})
+            out.append({"role": "assistant", "content": blocks})
+        else:
+            raise ClaudeRequestError(f"Unknown message role {role!r} in history")
+
+    if pending_ids:
+        raise ClaudeRequestError(f"Tool calls {pending_ids!r} have no results")
+    flush_results()
+
+    return ("\n\n".join(system_parts) if system_parts else None), out
+
+
+def _claude_usage(usage: Any) -> tuple[int, int, dict[str, Any] | None, bool, bool]:
+    """(prompt_tokens, completion_tokens, usage_raw, usage_known, lower_bound) from a Claude usage object.
+
+    Claude reports uncached input, cache writes and cache reads separately.
+    prompt_tokens is their sum, so it is comparable with providers that
+    count cached tokens as input; usage_raw keeps the split for pricing.
+
+    - usage_known is False when the input or output count is missing: the
+      call's usage can't be trusted at all, and callers must record null.
+    - lower_bound is True when usage is known but a cache count is missing,
+      so prompt_tokens is "at least" that many.
+    """
+    if usage is None:
+        return 0, 0, None, False, False
+    raw = usage.model_dump(mode="json") if hasattr(usage, "model_dump") else dict(usage)
+    input_tokens = raw.get("input_tokens")
+    output_tokens = raw.get("output_tokens")
+    cache_write = raw.get("cache_creation_input_tokens")
+    cache_read = raw.get("cache_read_input_tokens")
+    known = isinstance(input_tokens, int) and isinstance(output_tokens, int)
+    lower_bound = known and not (isinstance(cache_write, int) and isinstance(cache_read, int))
+    prompt = sum(v for v in (input_tokens, cache_write, cache_read) if isinstance(v, int))
+    completion = output_tokens if isinstance(output_tokens, int) else 0
+    return prompt, completion, raw, known, lower_bound
+
+
+def _claude_error_response(
+    kind: str, message: str, *, stop_reason: str | None, model: str | None, usage: Any
+) -> ProviderResponse:
+    prompt, completion, raw, known, lower_bound = _claude_usage(usage)
+    return ProviderResponse(
+        content=None,
+        tool_calls=[],
+        finish_reason=stop_reason or "error",
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        provider=CLAUDE_PROVIDER,
+        model=model,
+        usage_raw=raw,
+        usage_known=known,
+        usage_lower_bound=lower_bound,
+        error_kind=kind,
+        error=message,
+    )
+
+
+def _normalise_claude_response(resp: Any) -> ProviderResponse:
+    """Turn a Claude Message into a ProviderResponse, or an explicit error one.
+
+    A response only counts as usable if it ended normally with text (the
+    final hypothesis) or with complete tool calls. Refusals, truncation,
+    empty output, unknown stop reasons and tool calls with bad arguments are
+    surfaced as errors, never passed on as a quiet success.
+    """
+    stop_reason = resp.stop_reason
+    model = getattr(resp, "model", None)
+    usage = getattr(resp, "usage", None)
+
+    def fail(kind: str, message: str) -> ProviderResponse:
+        return _claude_error_response(kind, message, stop_reason=stop_reason, model=model, usage=usage)
+
+    if stop_reason == "refusal":
+        details = getattr(resp, "stop_details", None)
+        category = getattr(details, "category", None) if details else None
+        explanation = getattr(details, "explanation", None) if details else None
+        suffix = f" (category: {category})" if category else ""
+        if explanation:
+            suffix += f": {explanation}"
+        return fail("refusal", f"Claude declined the request{suffix}")
+    if stop_reason == "max_tokens":
+        return fail("truncated", "Claude's response was cut off at the output token limit")
+    if stop_reason == "model_context_window_exceeded":
+        return fail("truncated", "Claude's response was cut off by the context window limit")
+    if stop_reason not in ("end_turn", "stop_sequence", "tool_use"):
+        return fail("unsupported_stop_reason", f"Unsupported Claude stop reason: {stop_reason!r}")
+
+    text_chunks: list[str] = []
+    ordered_blocks: list[dict[str, Any]] = []
+    tool_calls: list[ToolCallRequest] = []
+    for block in resp.content or []:
+        if block.type == "tool_use":
+            if not block.name or not isinstance(block.id, str) or not block.id:
+                return fail("malformed_tool_arguments", "Claude returned a tool call with no name or id")
+            if not isinstance(block.input, dict):
+                return fail(
+                    "malformed_tool_arguments",
+                    f"Claude returned non-object arguments for tool {block.name!r}",
+                )
+            tool_calls.append(ToolCallRequest(id=block.id, name=block.name, arguments=block.input))
+        elif block.type == "text" and block.text:
+            text_chunks.append(block.text)
+        # Every block is kept in order, exactly as sent, so the turn can be
+        # replayed unmodified (thinking blocks must be; text and tool_use
+        # order is preserved too rather than regrouped).
+        ordered_blocks.append(block.model_dump(mode="json", exclude_none=True))
+
+    if stop_reason == "tool_use" and not tool_calls:
+        return fail("malformed_tool_arguments", "Claude stopped for tool use but sent no tool call")
+    if tool_calls:
+        tool_calls[0].provider_metadata = {"anthropic_content_blocks": ordered_blocks}
+
+    # Text that comes with tool calls is intermediate narration, kept in the
+    # recorded blocks for replay. It is not an answer: leaving it in content
+    # would let the orchestrator persist it as the final hypothesis if the
+    # loop ran out of iterations while Claude was still calling tools.
+    content = "\n".join(text_chunks) if text_chunks and not tool_calls else None
+    if not tool_calls and not (content and content.strip()):
+        return fail("empty_response", "Claude returned no text and no tool calls")
+
+    prompt, completion, raw, known, lower_bound = _claude_usage(usage)
+    return ProviderResponse(
+        content=content,
+        tool_calls=tool_calls,
+        finish_reason=stop_reason,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        provider=CLAUDE_PROVIDER,
+        model=model,
+        usage_raw=raw,
+        usage_known=known,
+        usage_lower_bound=lower_bound,
+    )
+
+
+def call_claude(
+    messages: list[dict],
+    tool_schemas: list[dict],
+    *,
+    model: str | None = None,
+) -> ProviderResponse:
+    """Call Claude with tool-calling enabled.
+
+    SDK retries are off (max_retries=0): the benchmark counts every model
+    call, so a hidden retry would be an uncounted, unpriced one. Failures
+    raise and the orchestrator reports them.
+    """
+    import anthropic  # lazy import so a missing key or package never breaks startup
+
+    settings = get_settings()
+    client = anthropic.Anthropic(
+        api_key=settings.anthropic_api_key or None,
+        max_retries=0,
+        timeout=settings.anthropic_timeout_seconds,
+    )
+    model = model or settings.anthropic_model
+
+    system, claude_messages = _build_claude_messages(messages)
+
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "max_tokens": settings.anthropic_max_output_tokens,
+        "messages": claude_messages,
+    }
+    if system:
+        kwargs["system"] = system
+    if tool_schemas:
+        kwargs["tools"] = _build_claude_tools(tool_schemas)
+    if settings.anthropic_effort:
+        kwargs["output_config"] = {"effort": settings.anthropic_effort}
+
+    logger.debug("LLM request | model=%s messages=%d tools=%d", model, len(claude_messages), len(tool_schemas))
+    resp = client.messages.create(**kwargs)
+    return _normalise_claude_response(resp)
+
+
+# ---------------------------------------------------------------------------
 # Provider dispatch
 # ---------------------------------------------------------------------------
 
@@ -274,5 +605,7 @@ def call_llm(
         return call_openai(messages, tool_schemas, model=model)
     if provider == "gemini":
         return call_gemini(messages, tool_schemas, model=model)
+    if provider == "anthropic":
+        return call_claude(messages, tool_schemas, model=model)
 
-    raise ValueError(f"Unknown LLM provider: {provider!r}.  Set LLM_PROVIDER=openai or gemini in .env")
+    raise ValueError(f"Unknown LLM provider: {provider!r}.  Set LLM_PROVIDER=openai, gemini or anthropic in .env")
