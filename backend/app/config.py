@@ -23,6 +23,17 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
 
+    # Claude (LLM_PROVIDER=anthropic). The model id is deliberately a setting,
+    # not a constant: check it against Anthropic's current model list before a
+    # benchmark run and change it here, nothing else needs touching.
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-haiku-5-5"
+    # Thinking tokens count toward this cap, so it is sized with room for them.
+    anthropic_max_output_tokens: int = 16000
+    # Empty means "use the API's default effort for the model".
+    anthropic_effort: str = ""
+    anthropic_timeout_seconds: float = 120.0
+
     sim_system_base_url: str = "http://localhost:9000"
 
     # Background jobs (ingestion from the simulated system, runbook seeding).
