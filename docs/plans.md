@@ -1,6 +1,6 @@
 # Sentra 2.0: Do More Agents Actually Help?
 
-> Source: `Sentra_2.0_Plan.pdf` · Window: Dec 14 to Dec 31, 2026 · Budget: about 2.5 to 3 hours a day, Dec 25 off (an estimate)
+> Window: Dec 14 to Dec 31, 2026 · Budget: about 2.5 to 3 hours a day, Dec 25 off (an estimate)
 > Related: [`spec.md`](spec.md) · [`progress.md`](progress.md) · [`../README.md`](../README.md)
 
 ---
@@ -75,17 +75,20 @@ These help build Sentra. They are not the models running inside it.
 
 | Role | Agent | Prompt to start with |
 |------|-------|----------------------|
-| Planner | ChatGPT | Read the README and spec. Break this phase into tasks with acceptance tests. No code. |
-| Executor | Codex | Implement task N on a new branch. Do not change the approval gate. Run tests. |
-| Critic | Claude Code, plus Codex code review | Find bugs, answer-key leaks, approval bypasses and unfair comparisons in this diff. |
+| Planner | Codex | Read the README, spec and plans.md. Break this phase into tasks with acceptance tests. No code. |
+| Executor | Claude Code | Implement task N on a new branch. Do not change the approval gate. Run tests. |
+| Critic | Codex code review (a different model from the Executor) | Find bugs, answer-key leaks, approval bypasses and unfair comparisons in this diff. |
 | Tool-User / Connector | ChatGPT agent features or Codex | Walk through the demo flow and report failures. Use a test account; approve only simulated actions. |
 | Coordinator | You | Keep `TASKS.md`, `AGENTS.md` (project rules) and a decision log. Merge only when checks pass. |
 
 Notes:
 
-- ChatGPT and Codex share one Plus usage allowance, so save Codex for implementation.
-- If Codex runs low, Claude Code takes over as Executor.
-- Do not paste secrets into either tool.
+- Codex plans and Claude Code executes. Codex does the lighter work (planning and review), Claude Code does the implementation.
+- ChatGPT and Codex share one Plus usage allowance. Planning and review are lighter than implementation, so it should stretch further.
+- Keep the Critic a different model from the Executor, so Claude Code's work is never reviewed only by Claude Code.
+- If Codex runs low, ChatGPT takes over planning and review.
+- Claude Code reads `CLAUDE.md`; Codex reads `AGENTS.md`. Keep the shared rules in `AGENTS.md` and point `CLAUDE.md` at it, so both agents follow the same rules.
+- Do not paste secrets into any of them.
 
 ---
 
@@ -200,7 +203,7 @@ Cut in this order:
 | Cost surprise on the 135-run sweep | Run one first, extrapolate, then launch. |
 | Tuning on the held-back set | Held-back scenarios are not run until Phase 4. |
 | Hosting limits hit at launch | Check Railway, Vercel and Supabase limits before going public. |
-| Allowance runs out mid-build | Claude Code takes over as Executor if Codex is low. |
+| Allowance runs out mid-build | ChatGPT takes over planning and review if Codex is low. |
 
 ---
 
@@ -208,7 +211,7 @@ Cut in this order:
 
 - Keep one decision log. Record every choice that affects comparability (metric rules, scenario selection, prompt freeze).
 - One branch per task. Merge only when checks pass.
-- Phase work follows the same loop: ChatGPT breaks it into tasks with acceptance tests, Codex implements, Claude Code and Codex review, you merge.
+- Phase work follows the same loop: Codex breaks it into tasks with acceptance tests, Claude Code implements, Codex reviews the diff, you merge.
 - Never paste secrets into any assistant.
 
 ---
@@ -225,7 +228,7 @@ Fill in the bracketed finding only after the Phase 4 run, with the real numbers.
 
 ## 12. Open questions
 
-These are not settled by the source plan. Decide them early in Phase 1 and record them in the decision log:
+These are not settled by this plan. Decide them early in Phase 1 and record them in the decision log:
 
 - Which 5 of the 9 new scenarios are held back, and how are they hidden from development?
 - What is the exact match rule for accuracy?
