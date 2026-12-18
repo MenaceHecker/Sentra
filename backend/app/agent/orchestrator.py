@@ -143,6 +143,40 @@ def _parse_final_response(text: str) -> dict[str, Any]:
     return result
 
 
+def _llm_call_detail(settings: Any, response: ProviderResponse, iteration: int) -> dict[str, Any]:
+    """Audit detail for one model call.
+
+    Providers that report which model answered (and the full usage split)
+    are recorded as reported; the others keep the original settings-based
+    fields, so existing audit entries and their readers don't change.
+    """
+    provider = response.provider or settings.llm_provider
+    if response.model:
+        model = response.model
+    elif settings.llm_provider.lower() == "gemini":
+        model = settings.gemini_model
+    else:
+        model = settings.llm_model
+    detail: dict[str, Any] = {
+        "iteration": iteration,
+        "provider": provider,
+        "model": model,
+        "prompt_tokens": response.prompt_tokens,
+        "completion_tokens": response.completion_tokens,
+    }
+    if response.provider:
+        detail["finish_reason"] = response.finish_reason
+        detail["usage_known"] = response.usage_known
+        detail["usage_lower_bound"] = response.usage_lower_bound
+        detail["usage_raw"] = response.usage_raw
+        if not response.usage_known:
+            # Unknown is null, never zero: a zero here would be summed into
+            # token totals as if the call had cost nothing.
+            detail["prompt_tokens"] = None
+            detail["completion_tokens"] = None
+    return detail
+
+
 # ---------------------------------------------------------------------------
 # Evidence helpers
 # ---------------------------------------------------------------------------
@@ -275,14 +309,31 @@ def run_investigation(
             incident_id,
             "system",
             "llm_call",
-            {
-                "iteration": iterations,
-                "provider": settings.llm_provider,
-                "model": settings.gemini_model if settings.llm_provider.lower() == "gemini" else settings.llm_model,
-                "prompt_tokens": response.prompt_tokens,
-                "completion_tokens": response.completion_tokens,
-            },
+            _llm_call_detail(settings, response, iterations),
         )
+
+        # An unusable response (refusal, truncation, empty output, malformed
+        # tool arguments) ends the investigation here, with the usage above
+        # already recorded. It must never fall through to be parsed as a
+        # final hypothesis.
+        if response.error_kind:
+            logger.warning(
+                "LLM response unusable | incident_id=%s kind=%s message=%s",
+                incident_id,
+                response.error_kind,
+                response.error,
+            )
+            write_audit(
+                db,
+                incident_id,
+                "system",
+                "llm_error",
+                {"message": response.error, "kind": response.error_kind, "iteration": iterations},
+            )
+            incident.status = "investigating"  # leave open for retry
+            db.commit()
+            yield ErrorEvent(message=f"LLM error: {response.error}")
+            return
 
         # No tool calls → model is done, go to hypothesis parsing
         if not response.tool_calls:
