@@ -84,6 +84,7 @@ class Store:
         self.tick_interval_seconds = settings.tick_interval_seconds
         self.generation = 0  # how many evaluation setups have completed
         self.reference_time: datetime | None = None
+        self.fixture_id: str | None = None  # set while a fixture, not the live generator, supplies the data
         # Setup bookkeeping. Attempts are numbered in arrival order and the
         # outcome of each is recorded under state_lock, a small lock that is
         # never held while waiting for the store lock. Readiness is then "the
