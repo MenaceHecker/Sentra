@@ -9,6 +9,7 @@ COPY app ./app
 COPY alembic ./alembic
 COPY alembic.ini .
 COPY runbooks ./runbooks
+COPY evaluation_runbooks ./evaluation_runbooks
 
 EXPOSE 8000
 # Migrations run on every container start, not just the first one: alembic
