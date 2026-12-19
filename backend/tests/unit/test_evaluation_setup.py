@@ -40,6 +40,8 @@ from app.models import (
     Incident,
     LogEntry,
     MetricPoint,
+    RunbookChunk,
+    RunbookDocument,
     Service,
     ToolCall,
     User,
@@ -71,6 +73,8 @@ def make_session(engine: sa.Engine) -> Generator[SessionFactory, None, None]:
         session.close()
     with Session(bind=engine) as cleaner:
         for table in (
+            RunbookChunk,
+            RunbookDocument,
             AuditLog,
             Evidence,
             Hypothesis,
