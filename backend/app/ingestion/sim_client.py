@@ -32,6 +32,23 @@ class SimEvalClientProtocol(SimSystemClientProtocol, Protocol):
     def get_eval_status(self) -> dict[str, Any]: ...
 
 
+class SimSetupClientProtocol(SimEvalClientProtocol, Protocol):
+    """What the setup orchestration needs: everything evaluation ingestion
+    needs, plus the simulator's setup call. The real client raises
+    SimulatorSetupError for anything but an exact 200 with ready true."""
+
+    def eval_setup(
+        self,
+        *,
+        seed: int,
+        reference_time: datetime,
+        baseline_ticks: int = ...,
+        tick_interval_seconds: float = ...,
+        deploys_per_service: int = ...,
+        freeze_clock: bool = ...,
+    ) -> dict[str, Any]: ...
+
+
 class SimSystemClient:
     """Thin sync HTTP client over the simulated system's API. Kept
     deliberately simple and synchronous so the ingestion pipeline is easy
