@@ -52,7 +52,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         with SessionLocal() as db:
             seed_services(db)
             ingest_all_runbooks(db, get_embedding_provider())
-        task = asyncio.create_task(_ingestion_loop())
+        # In evaluation mode telemetry changes only through
+        # app.ingestion.setup. A timer ingesting on its own would pull in
+        # whatever the simulator is doing between setups, so it stays off.
+        if not settings.evaluation_mode:
+            task = asyncio.create_task(_ingestion_loop())
 
     yield
 
