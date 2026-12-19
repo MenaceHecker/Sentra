@@ -4,6 +4,7 @@ import os
 # tick immediately (see app/main.py), which is all tests rely on.
 os.environ.setdefault("TICK_INTERVAL_SECONDS", "999")
 
+import random  # noqa: E402
 from collections.abc import Generator  # noqa: E402
 
 import pytest  # noqa: E402
@@ -22,6 +23,16 @@ def client() -> Generator[TestClient, None, None]:
         service_state.logs.clear()
         service_state.metrics.clear()
         service_state.deploys.clear()
+    # Evaluation controls live on the store too, so put them back to the
+    # live-demo defaults.
+    store.rng = random.Random()
+    store.frozen = False
+    store.clock = None
+    store.generation = 0
+    store.reference_time = None
+    store.setup_attempts = 0
+    store.last_ok_attempt = 0
+    store.last_failed_attempt = 0
 
     with TestClient(app) as test_client:
         yield test_client
