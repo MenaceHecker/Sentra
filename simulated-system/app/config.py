@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     evaluation_mode: bool = False
     eval_setup_token: str = ""
 
+    # External directory of observation-only fixture artifacts (see app/fixture_loader.py).
+    # Empty means none: a setup that asks for a fixture then fails, with no fallback.
+    fixture_dir: str = ""
+
     # How much log/metric history to keep in memory per service before old
     # entries get dropped. This is a live demo system, not a data store.
     log_buffer_size: int = 2000
