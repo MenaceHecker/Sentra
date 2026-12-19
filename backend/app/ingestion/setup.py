@@ -118,6 +118,10 @@ class SetupRequest:
     tick_interval_seconds: float = 2.0
     deploys_per_service: int = 6
     run_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    # A fixture artifact (held outside the repository, on the simulator side) that supplies the whole
+    # observed window. When set, baseline_ticks and tick_interval_seconds are the simulator's to report
+    # rather than ours to dictate, and the receipt checks that follow the fixture contract instead.
+    fixture_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +147,8 @@ class SetupReceipt:
     tick_interval_seconds: float
     deploys_per_service: int
     counts: tuple[ServiceCounts, ...]
+    fixture_id: str = ""  # empty when no fixture was used, so the receipt keeps plain value types
+    fixture_version: str = ""
 
 
 def _check_environment(engine: Engine, request: SetupRequest) -> None:
@@ -194,11 +200,24 @@ def _validate_receipt(
     if not _is_int(seed) or seed != request.seed:
         raise ValueError("seed is not an integer equal to the request's")
     ticks = response.get("baseline_ticks")
-    if not _is_int(ticks) or ticks != request.baseline_ticks:
-        raise ValueError("baseline_ticks is not an integer equal to the request's")
     interval = response.get("tick_interval_seconds")
-    if not _is_number(interval) or interval != request.tick_interval_seconds:
-        raise ValueError("tick_interval_seconds is not a number equal to the request's")
+    if request.fixture_id is None:
+        if not _is_int(ticks) or ticks != request.baseline_ticks:
+            raise ValueError("baseline_ticks is not an integer equal to the request's")
+        if not _is_number(interval) or interval != request.tick_interval_seconds:
+            raise ValueError("tick_interval_seconds is not a number equal to the request's")
+        if response.get("fixture_id") is not None:
+            raise ValueError("the simulator reports a fixture that was not requested")
+    else:
+        if not _is_int(ticks) or ticks < 1:
+            raise ValueError("baseline_ticks is missing or not a positive integer")
+        if not _is_number(interval) or interval <= 0:
+            raise ValueError("tick_interval_seconds is missing or not a positive number")
+        if response.get("fixture_id") != request.fixture_id:
+            raise ValueError("fixture_id does not match the request")
+        version = response.get("fixture_version")
+        if not isinstance(version, str) or not version:
+            raise ValueError("fixture_version is missing")
     if response.get("freeze_clock") is not True:
         raise ValueError("the simulator did not freeze its clock")
 
@@ -213,10 +232,15 @@ def _validate_receipt(
         values = {key: entry.get(key) if isinstance(entry, Mapping) else None for key in ("logs", "metrics", "deploys")}
         if any(not _is_int(v) or v < 0 for v in values.values()):
             raise ValueError(f"counts for {name} are missing or negative")
-        if values["metrics"] != METRICS_PER_TICK * request.baseline_ticks:
-            raise ValueError(f"{name} reports {values['metrics']} metric points for {request.baseline_ticks} ticks")
-        if values["deploys"] != request.deploys_per_service:
-            raise ValueError(f"{name} reports {values['deploys']} deploys, expected {request.deploys_per_service}")
+        if request.fixture_id is None:
+            if values["metrics"] != METRICS_PER_TICK * request.baseline_ticks:
+                raise ValueError(f"{name} reports {values['metrics']} metric points for {request.baseline_ticks} ticks")
+            if values["deploys"] != request.deploys_per_service:
+                raise ValueError(f"{name} reports {values['deploys']} deploys, expected {request.deploys_per_service}")
+        elif values["metrics"] < METRICS_PER_TICK * ticks or values["deploys"] < request.deploys_per_service:
+            # A fixture adds older coarse points and its own deploys, so these are floors; the ingested
+            # counts are still compared exactly with what the simulator reports.
+            raise ValueError(f"{name} reports fewer points or deploys than the fixture window needs")
         counts.append(ServiceCounts(name, values["logs"], values["metrics"], values["deploys"]))
     return generation, baseline_hash, tuple(counts)
 
@@ -316,6 +340,7 @@ def prepare_evaluation_run(engine: Engine, client: SimSetupClientProtocol, reque
                     tick_interval_seconds=request.tick_interval_seconds,
                     deploys_per_service=request.deploys_per_service,
                     freeze_clock=True,
+                    **({"fixture_id": request.fixture_id} if request.fixture_id is not None else {}),
                 )
 
                 stage = "validate_receipt"
@@ -414,8 +439,12 @@ def prepare_evaluation_run(engine: Engine, client: SimSetupClientProtocol, reque
         baseline_hash=baseline_hash,
         reference_time=request.reference_time,
         seed=request.seed,
-        baseline_ticks=request.baseline_ticks,
-        tick_interval_seconds=request.tick_interval_seconds,
+        baseline_ticks=request.baseline_ticks if request.fixture_id is None else response["baseline_ticks"],
+        tick_interval_seconds=(
+            request.tick_interval_seconds if request.fixture_id is None else response["tick_interval_seconds"]
+        ),
         deploys_per_service=request.deploys_per_service,
         counts=counts,
+        fixture_id=request.fixture_id or "",
+        fixture_version=response["fixture_version"] if request.fixture_id is not None else "",
     )
