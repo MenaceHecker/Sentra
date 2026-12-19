@@ -30,6 +30,7 @@ def client() -> Generator[TestClient, None, None]:
     store.clock = None
     store.generation = 0
     store.reference_time = None
+    store.fixture_id = None
     store.setup_attempts = 0
     store.last_ok_attempt = 0
     store.last_failed_attempt = 0

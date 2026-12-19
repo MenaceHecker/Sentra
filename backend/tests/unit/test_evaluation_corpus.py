@@ -150,3 +150,21 @@ def test_a_missing_demo_directory_is_still_quietly_empty_outside_evaluation_mode
     monkeypatch.setattr("app.runbooks.RUNBOOKS_DIR", tmp_path / "does-not-exist")
 
     assert ingest_all_runbooks(db_session, FakeEmbeddingProvider()) == []
+
+
+def test_payment_failures_search_returns_a_section_naming_both_provider_and_credential_causes(
+    db_session: Session, evaluation_mode: None
+) -> None:
+    """Fixed assertion 3 of the conflicting-signals design, checked through the real search."""
+    from app.search import search_runbooks
+
+    provider = FakeEmbeddingProvider()
+    ingest_all_runbooks(db_session, provider)
+
+    results = search_runbooks(db_session, provider, "payment failures", top_k=5)
+
+    texts = [r.chunk.content.lower() for r in results]
+    assert any("provider" in t and ("credential" in t or "configuration" in t) for t in texts)
+    # It lists possible sources without tying any symptom to one of them.
+    section = next(t for t in texts if "payment failures" in t)
+    assert "known issue" not in section and "###" not in section

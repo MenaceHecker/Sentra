@@ -33,6 +33,16 @@ payments-service's own metrics.
 5. Prefer an explanation that fits the timing, the messages and the
    metrics together over one that fits only one of them.
 
+## Payment failures
+
+Failed payments can come from several places: a problem on the payment
+provider's side, which may be an outage or an intermittent one, a
+credential or configuration problem in how this service reaches the
+provider, or a change in this service's own behaviour. Each leaves
+different evidence in the error messages, in how failures are spread
+across traffic and across time, and in the deploy history, so look at
+those before settling on one.
+
 ## Escalation
 
 If the evidence points to the payment provider rather than to this
