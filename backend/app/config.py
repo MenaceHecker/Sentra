@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     anthropic_timeout_seconds: float = 120.0
 
     sim_system_base_url: str = "http://localhost:9000"
+    # Harness-only credential for the simulator's evaluation setup routes.
+    # Placeholder here, set in your own environment, never committed.
+    sim_eval_setup_token: str = ""
+    # How long ingestion or an evaluation setup waits for the shared
+    # advisory lock before giving up.
+    ingestion_lock_timeout_seconds: float = 30.0
 
     # Background jobs (ingestion from the simulated system, runbook seeding).
     # Tests set this to false so they never touch the real dev database or
