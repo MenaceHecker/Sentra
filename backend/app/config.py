@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     # advisory lock before giving up.
     ingestion_lock_timeout_seconds: float = 30.0
 
+    # Benchmark evaluation (same EVALUATION_MODE switch the simulator uses).
+    # Off by default. When on, the backend does not ingest on its own timer:
+    # telemetry only changes through app.ingestion.setup, which also deletes
+    # it, so it will only run against a database whose name matches
+    # evaluation_database_name. Leave that empty and setup refuses to run.
+    evaluation_mode: bool = False
+    evaluation_database_name: str = ""
+
     # Background jobs (ingestion from the simulated system, runbook seeding).
     # Tests set this to false so they never touch the real dev database or
     # depend on the simulated system being up.
