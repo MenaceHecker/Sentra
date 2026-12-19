@@ -46,6 +46,7 @@ class SimSetupClientProtocol(SimEvalClientProtocol, Protocol):
         tick_interval_seconds: float = ...,
         deploys_per_service: int = ...,
         freeze_clock: bool = ...,
+        fixture_id: str | None = ...,
     ) -> dict[str, Any]: ...
 
 
@@ -115,6 +116,7 @@ class SimSystemClient:
         tick_interval_seconds: float = 2.0,
         deploys_per_service: int = 6,
         freeze_clock: bool = False,
+        fixture_id: str | None = None,
         token: str | None = None,
     ) -> dict[str, Any]:
         """Asks the simulator to restore a seeded baseline (harness only).
@@ -131,6 +133,8 @@ class SimSystemClient:
             "deploys_per_service": deploys_per_service,
             "freeze_clock": freeze_clock,
         }
+        if fixture_id is not None:
+            body["fixture_id"] = fixture_id
         response = self._client.post("/eval/setup", json=body, headers=self._eval_headers(token))
         payload = self._exact_200(response, "setup")
         if payload.get("ready") is not True:
