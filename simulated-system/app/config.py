@@ -12,6 +12,12 @@ class Settings(BaseSettings):
     # How often the background generator emits a new batch of logs and metrics.
     tick_interval_seconds: float = 2.0
 
+    # Evaluation-only setup (see app/routers/eval_setup.py). Off by default:
+    # outside evaluation mode the /eval routes don't exist. The token is a
+    # placeholder here and comes from the environment, never from the repo.
+    evaluation_mode: bool = False
+    eval_setup_token: str = ""
+
     # How much log/metric history to keep in memory per service before old
     # entries get dropped. This is a live demo system, not a data store.
     log_buffer_size: int = 2000
