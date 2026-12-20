@@ -18,12 +18,22 @@ import functools
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from app.config import get_settings
 from app.deps import get_current_user
 from app.ingestion.sim_client import SimSystemClient
 from app.models import User
 from app.schemas import InjectScenarioResponse, ScenarioOut
 
-router = APIRouter(prefix="/api/scenarios", tags=["scenarios"])
+
+def _not_in_evaluation_mode() -> None:
+    """The scenario list carries each scenario's cause as its description, and inject and reset change the
+    simulator under a benchmark run. In evaluation mode none of them exists for anyone: the harness talks to
+    the simulator directly, and no user-facing route can show or alter a scenario."""
+    if get_settings().evaluation_mode:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not Found")
+
+
+router = APIRouter(prefix="/api/scenarios", tags=["scenarios"], dependencies=[Depends(_not_in_evaluation_mode)])
 
 
 def _proxy_sim_system_errors(func):  # noqa: ANN001, ANN202 - tiny local decorator, not public API

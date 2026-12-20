@@ -39,6 +39,7 @@ investigation (item 8) is what closes the rest.
 
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -203,14 +204,33 @@ def ingest_evaluation_locked(
 
 
 def run_evaluation_ingestion_cycle(
-    db: Session, client: SimEvalClientProtocol, expected: EvaluationExpectation
+    db: Session,
+    client: SimEvalClientProtocol,
+    expected: EvaluationExpectation,
+    *,
+    while_locked: Callable[[], None] | None = None,
+    after_commit: Callable[[], None] | None = None,
 ) -> dict[str, int]:
     """Evaluation ingestion with the shared lock: taken before the state is read
-    or anything is fetched, held through commit or rollback."""
+    or anything is fetched, held through commit or rollback.
+
+    `while_locked`, when given, runs once the lock is held and before anything is fetched. A harness uses it
+    to change the simulator (inject a scenario, tick the clock) under the same lock the ingestion then
+    uses, so one lock covers the whole step and nothing has to take it a second time. It runs only after
+    the stored state and the simulator have been checked against `expected`, so a superseding setup is
+    refused before anything is changed. `after_commit` runs after the commit and before the lock is
+    released, so a checkpoint taken there cannot include anyone else's change. Neither may take the lock
+    itself; this function is the only lock holder."""
     with AdvisoryLock(engine_of(db.get_bind())):
         try:
+            if while_locked is not None:
+                state = _check_stored_state(db, expected)
+                _check_simulator(client, state, "before the change")
+                while_locked()
             counts = ingest_evaluation_locked(db, client, expected)
             db.commit()
+            if after_commit is not None:
+                after_commit()
             return counts
         except BaseException as exc:
             db.rollback()
