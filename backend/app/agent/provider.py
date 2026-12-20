@@ -23,6 +23,15 @@ from app.config import get_settings
 logger = logging.getLogger(__name__)
 
 
+class PreflightError(Exception):
+    """Something failed before any request was sent to the model.
+
+    Nothing was billed and nothing reached the provider, so the benchmark does not count it as a model
+    call. Anything that fails once a request may have left (a timeout, an API error, an unusable answer)
+    is not a preflight error and is counted.
+    """
+
+
 @dataclass
 class ToolCallRequest:
     """A single tool-call the model wants to make.
@@ -108,7 +117,8 @@ def call_openai(
     from openai import OpenAI  # lazy import so missing key never breaks startup
 
     settings = get_settings()
-    client = OpenAI(api_key=settings.openai_api_key)
+    # No hidden SDK retries: the benchmark counts every model call, and a silent retry would be an uncounted one.
+    client = OpenAI(api_key=settings.openai_api_key, max_retries=0)
     model = model or settings.llm_model
 
     kwargs: dict[str, Any] = {
@@ -224,7 +234,10 @@ def call_gemini(
     from google.genai import types
 
     settings = get_settings()
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),  # one attempt, no retries
+    )
     model = model or settings.gemini_model
 
     system_instruction, contents = _build_gemini_contents(messages)
@@ -299,7 +312,7 @@ def call_gemini(
 CLAUDE_PROVIDER = "anthropic"
 
 
-class ClaudeRequestError(ValueError):
+class ClaudeRequestError(PreflightError, ValueError):
     """The conversation history can't be translated into a valid Claude request."""
 
 
@@ -557,29 +570,36 @@ def call_claude(
     call, so a hidden retry would be an uncounted, unpriced one. Failures
     raise and the orchestrator reports them.
     """
-    import anthropic  # lazy import so a missing key or package never breaks startup
-
     settings = get_settings()
-    client = anthropic.Anthropic(
-        api_key=settings.anthropic_api_key or None,
-        max_retries=0,
-        timeout=settings.anthropic_timeout_seconds,
-    )
-    model = model or settings.anthropic_model
+    # Everything up to the request itself can fail without anything having been sent. Those failures are
+    # preflight errors: not a model call, not billed, not counted.
+    try:
+        import anthropic  # lazy import so a missing key or package never breaks startup
 
-    system, claude_messages = _build_claude_messages(messages)
+        client = anthropic.Anthropic(
+            api_key=settings.anthropic_api_key or None,
+            max_retries=0,
+            timeout=settings.anthropic_timeout_seconds,
+        )
+        model = model or settings.anthropic_model
 
-    kwargs: dict[str, Any] = {
-        "model": model,
-        "max_tokens": settings.anthropic_max_output_tokens,
-        "messages": claude_messages,
-    }
-    if system:
-        kwargs["system"] = system
-    if tool_schemas:
-        kwargs["tools"] = _build_claude_tools(tool_schemas)
-    if settings.anthropic_effort:
-        kwargs["output_config"] = {"effort": settings.anthropic_effort}
+        system, claude_messages = _build_claude_messages(messages)
+
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "max_tokens": settings.anthropic_max_output_tokens,
+            "messages": claude_messages,
+        }
+        if system:
+            kwargs["system"] = system
+        if tool_schemas:
+            kwargs["tools"] = _build_claude_tools(tool_schemas)
+        if settings.anthropic_effort:
+            kwargs["output_config"] = {"effort": settings.anthropic_effort}
+    except PreflightError:
+        raise
+    except Exception as exc:
+        raise PreflightError(f"could not prepare the Claude request: {exc}") from exc
 
     logger.debug("LLM request | model=%s messages=%d tools=%d", model, len(claude_messages), len(tool_schemas))
     resp = client.messages.create(**kwargs)
