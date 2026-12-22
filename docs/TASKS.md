@@ -119,7 +119,26 @@ Flags: GATE = touches the approval boundary; LEAK = could expose answers or held
     - Raw artifacts and development-only aggregates are saved without overwriting historical Gemini results.
     - Any subsequent tuning creates a new version and a separately labeled baseline.
 
-    Dependencies: 9.
+    Dependencies: 9, 11, the human citation audit implementation, and retry identifiability in the harness records (the last two are not yet numbered).
+
+11. Make human review authoritative for hypothesis grading in the offline scorer — LEAK
+
+    Implement the hypothesis-review part of decision D-1 (docs/decision-log.md) in backend/evaluator, on branch task-13-human-review-scoring (branch numbers differ from item numbers). Whole-hypothesis human rulings become the grade of record; automatic readings stay as provisional annotations. The citation audit is not in this item (see below).
+
+    Acceptance:
+    - Review packets are blind to mode and carry the complete anonymized final text (summary and reasoning), never an excerpt picked by the scorer.
+    - A complete ruling is required: true cause and every forbidden cause (asserted, not_asserted or cannot_decide), a service/area judgment (yes, no or cannot_decide), any other causal claim, the reason, reviewer, timestamp, protocol version and input binding. Incomplete rulings are rejected.
+    - Conservative mappings are fixed: a forbidden cause ruled cannot_decide counts as asserted; true-cause uncertainty counts as not asserted; area uncertainty counts as not named.
+    - A ruling is bound to the attempt id, scenario id, final text hash, key content hash and the key, rubric, anonymization and protocol versions. A ruling that does not match the current inputs is rejected as stale.
+    - A successfully completed run with a final hypothesis and no complete, current ruling has no grade of record: it stays needs-review and in every denominator, and final accuracy, false-cause and strict-correctness figures are withheld until every required review is complete. Pending counts are reported separately.
+    - "A memory leak is not a negligible contributor" and "A heap leak stopped the worker" both require review whatever the automatic reading says.
+    - Failed, timed-out or no-answer runs stay incorrect and no ruling can change that accuracy grade. Any hypothesis text such a run produced still gets cause review.
+    - Outputs label automatic readings provisional. Unknown retries stay null, never zero.
+    - Review packets, rulings and the ledger are evaluator-only. The approval gate and every investigator path are unchanged.
+
+    Not in this item, each a separate prerequisite for item 10: the human citation audit implementation (corrected inventories, audit-complete records and their hash binding, recomputed citation counts, no citation metric before the audit is complete), and retry identifiability in the harness records.
+
+    Dependencies: 2, 5, decision D-1, and the offline scorer merged into v2 (28281f9).
 
 After task 1, the independent workstreams are scoring (2), adapter (3), scenario design (4), and reset isolation (6).
 
