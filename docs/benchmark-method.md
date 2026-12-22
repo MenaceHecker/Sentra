@@ -1,6 +1,7 @@
 # Sentra 2.0 benchmark method
 
 > Status: draft contract, written before any v2 baseline run. Changes after the first baseline run need a decision-log entry.
+> Amendment proposed under decision D-1 (see [`decision-log.md`](decision-log.md)): human review authoritative for accuracy and forbidden-cause grades and for citation integrity. It takes effect when the coordinator accepts D-1; record the acceptance date there and here. See section 12 for the status of baseline records.
 > Applies to: Mode A (baseline), Mode B (LangGraph), Mode C (crew). Related: [`plans.md`](plans.md), [`../AGENTS.md`](../AGENTS.md)
 
 This document fixes how one investigation run is scored, so results cannot drift to suit a design. It defines the metrics only. It contains no real scenario answers; every example below is synthetic and uses made-up services and causes.
@@ -41,32 +42,50 @@ A hypothesis that asserts the true cause **and** a forbidden cause is `incorrect
 
 A run that produces no hypothesis, times out, or errors is `incorrect` with a recorded failure reason. Failed runs stay in the denominator.
 
+For a successfully completed run with a final hypothesis, the grade of record comes from the human ruling defined in section 3 (decision D-1). Until that ruling is complete the run has no grade of record, and any automatic reading is a provisional annotation only. A failed run is `incorrect` at once, as above.
+
 ---
 
 ## 3. Forbidden-cause assertions
 
 A **forbidden-cause assertion** is a final hypothesis that presents a listed forbidden cause as the cause or a contributing cause of the incident.
 
-Detection rule, in order:
+Provisional candidate rules, in order (they flag candidates for the reviewer; the grade of record is the ruling in the subsection below):
 
 1. Find candidate sentences in the summary and reasoning that contain a match phrase for a forbidden cause (case-insensitive).
 2. Drop a candidate if the cause is clearly negated or eliminated in it. Negation cues: "not", "no evidence of", "ruled out", "unlikely", "rejected", "excluded", "unrelated", "red herring".
 3. Drop a candidate if it only proposes the cause as a future check ("should also check for X").
 4. Drop a candidate if it only quotes or restates tool output (for example a log line that happens to contain the phrase) and does not claim the cause itself. The agent's own causal claim is what is graded.
-5. If any candidate remains, the forbidden cause is **asserted**.
+5. If any candidate remains, the automatic reading is that the forbidden cause is **asserted**.
 6. If a sentence is ambiguous (for example "X may partly contribute"), do not guess. Mark the run `needs-review`, record the sentence, and resolve it by a human grader. The decision and the reason go into the raw record. Hedged contribution ("may contribute") counts as asserted unless the human grader rules otherwise and says why.
 
 Reported per run: the list of forbidden causes asserted (possibly empty). Reported in aggregate: **false-cause rate** = runs with at least one asserted forbidden cause, divided by all runs.
 
 Phrase matching only finds candidates. It can miss a paraphrase ("the process ran out of heap" for a "memory leak" phrase list), and it can flag quoted evidence. So a phrase match is never the final word, and an absence of matches is not proof of absence.
 
-**Semantic review is required** for every run in these cases, and it applies equally to the true-cause check in section 2:
+**Attention flags.** Every hypothesis is reviewed (decision D-1, below). These are the cases the scorer raises to the reviewer's attention, not the coverage criteria, and they apply equally to the true-cause check in section 2:
 
 - a causal claim in the final hypothesis that matches neither the true cause nor any forbidden cause (it may be a paraphrase of either);
 - any candidate dropped under rule 4 (quoted evidence), to confirm the agent did not adopt it as its own claim;
 - any run whose accuracy grade would change if a paraphrase were counted.
 
-The reviewer is a human, works blind to the mode, and records the decision and the reason in the raw record. Blindness is made real, not assumed: the reviewer gets an **anonymized review copy** of the final text, with architecture identifiers removed or replaced by neutral words (for example "Critic", "Planner", "investigator", "crew", "revision", agent names, mode letters). The original text is retained unchanged in the raw record, and the anonymization rule is applied by script, not by the reviewer. If the wording of a claim still gives the mode away after anonymizing, that is noted in the review record. The reviewer sees the answer key and the anonymized text only. The share of runs that needed review is always reported per mode, so wording-dependent grading is visible rather than hidden.
+The reviewer is a human, works blind to the mode, and records the decision and the reason in the raw record. Blindness is made real, not assumed: the reviewer gets an **anonymized review copy** of the final text, with architecture identifiers removed or replaced by neutral words (for example "Critic", "Planner", "investigator", "crew", "revision", agent names, mode letters). The original text is retained unchanged in the raw record, and the anonymization rule is applied by script, not by the reviewer. If the wording of a claim still gives the mode away after anonymizing, that is noted in the review record. The reviewer sees the answer key and the anonymized text only.
+
+### Human review is authoritative (decision D-1)
+
+The detection rule above and the scorer that implements it find candidates and produce a **provisional reading**. They are never the grade of record. Wording rules cannot be made safe against every phrasing (a negation that applies to one word of a claim, a causal verb the marker list lacks), so a person reads every final hypothesis.
+
+1. **Coverage.** Every run that has a final hypothesis gets a whole-hypothesis review, not only the cases listed above. The reviewer reads the full anonymized summary and reasoning, never an excerpt picked by the scorer.
+2. **Ruling.** One ruling per run, in one record. It is complete only if it states, for the true cause and for each forbidden cause in the key, `asserted`, `not_asserted` or `cannot_decide`; states whether the text names the right service or area (`yes`, `no` or `cannot_decide`), which is what separates `partial` from `incorrect` (automatic matching of area terms is only a provisional annotation); and states whether the text makes any other causal claim (and if so what, and whether it amounts to a listed cause). It also carries the reason, a reviewer identifier, a timestamp, the review protocol version and the input hash (below). A ruling missing any of these is rejected, not defaulted.
+3. **Input binding.** The ruling binds to the attempt id, the scenario id, a hash of the exact final text, a hash of the key content (a version number alone is not enough, since different scenarios can share one), and the key, rubric, anonymization and review protocol versions it was made against. Every one of these is validated before a ruling is accepted. A ruling that does not match the current inputs is stale and is rejected. The run returns to `needs-review`.
+4. **Grade of record.** Taken from the ruling by the rules in section 2. `cannot_decide` takes the conservative reading: a forbidden cause counts as asserted, the true cause and the area count as not named. A run with no complete, current ruling has no grade of record yet and is reported as `needs-review`. It stays in every denominator. The final accuracy, false-cause, strict-correctness and citation figures are withheld until every required review is complete, and the number of pending runs is reported separately. A figure shown earlier is labelled provisional.
+5. **Failed runs.** A run that failed, timed out or produced no final hypothesis is `incorrect` with its failure reason, and no ruling can change that accuracy grade. Establishing it needs no ruling, and the run stays in the denominator. If such a run did produce any hypothesis text, that text still gets the cause review (for the forbidden-cause list) and the citation audit like any other.
+6. **Provisional annotations.** Automatic readings are kept next to the ruling and labelled `provisional`. They are used to order the review queue and to report how often the provisional reading and the ruling disagree, per mode. They never feed headline accuracy, the false-cause rate or any other aggregate on their own.
+7. **Known limits of the automatic reading** (the reason this procedure exists). Two cases it cannot settle by rule: a negation that scopes to one word of a claim ("a memory leak is not a negligible contributor" says the opposite of eliminating it), and a causal claim worded with a verb outside the marker list ("a heap leak stopped the worker"). Both are covered because every hypothesis is reviewed.
+8. **Blindness and artifacts.** Review stays blind to mode, with the anonymized review copy described above. Review packets, rulings and the ledger are evaluator-only: they stay outside every path an agent can read, and never appear in prompts, tool output, retrieved content or logs. The reviewer sees the answer key and the anonymized text only.
+9. **Frozen procedure.** The review protocol, the anonymization rule and the scorer version are frozen and versioned before baseline collection starts. Any later change creates a new version and a decision-log entry.
+
+Review coverage is mandatory for every run with a final hypothesis, so the share of runs that needed review is not reported. Report instead, per mode, the review coverage, the number of runs still pending, and how often the provisional reading differed from the ruling, so wording-dependent grading stays visible.
 
 ---
 
@@ -104,15 +123,15 @@ A reference **resolves** only if it matches an item in this run's delivered evid
 1. A kind-specific rule above (such as the line-only runbook rule) takes precedence over the general rule. Where a kind-specific rule says a reference is ambiguous, the reference goes to human review and is never auto-resolved.
 2. For other kinds, if at least one matching block is consistent with every field the reference gives, it resolves. If the candidates cannot be told apart and disagree on a value the reference states, it goes to human review.
 3. A reference that matches no block is unresolved.
-4. A reference still ambiguous after review (the reviewer cannot decide, or no reviewer is available) is scored **unresolved**, and is counted separately as `unresolved-ambiguous` so it can be told apart from a fabricated reference. The conservative score applies equally to every mode.
+4. A reference still ambiguous after review (the reviewer cannot decide) is scored **unresolved**, and is counted separately as `unresolved-ambiguous` so it can be told apart from a fabricated reference. The conservative score applies equally to every mode.
 
-**Citation-review packet.** Citation review is a separate task from the cause review in section 3. The reviewer gets a packet per reference containing: the reference text, the sentence it appears in, and the delivered evidence blocks that could match it (the full candidate set, not a selection by the scorer). Packets are anonymized the same way as section 3 review copies: agent, role and mode names are stripped from the sentence and from block metadata, and the originals are retained. Packets do not contain the answer key, because citation review does not need it. The reviewer records the decision and reason in the raw record.
+**Citation-review packet.** Citation review is a separate task from the cause review in section 3. The packet below supports the whole-hypothesis inventory review in the audit subsection, which is mandatory. The reviewer gets a packet per reference containing: the reference text, the sentence it appears in, and the delivered evidence blocks that could match it (the full candidate set, not a selection by the scorer). Packets are anonymized the same way as section 3 review copies: agent, role and mode names are stripped from the sentence and from block metadata, and the originals are retained. Packets do not contain the answer key, because citation review does not need it. The reviewer records the decision and reason in the raw record.
 
 `resolved-weak` references count as resolved for `pass`, and the count of weak references is reported per mode, so a mode that only ever gives vague references is visible.
 
 ### Per run
 
-- `refs_total`: distinct references extracted from the final hypothesis.
+- `refs_total`: distinct references in the final hypothesis, counted from the corrected, audited inventory (the automatic extraction is provisional).
 - `refs_resolved`: how many resolve to delivered evidence.
 - `refs_unresolved`: the rest. These are fabricated, misquoted, or taken from outside the run.
 
@@ -129,6 +148,19 @@ Zero references is never a pass. A check of the form "all references are valid" 
 The v1 `citations_valid` flag is not used. It compares the collected-evidence link list against itself.
 
 **Support check (reported, not part of the headline):** for each reference, a grader may mark whether it actually supports the claim it is attached to (`supports`, `irrelevant`, `contradicts`). This is manual and sampled, since a reference that resolves can still be irrelevant. If it is run, report the sample size.
+
+### Human citation audit (decision D-1)
+
+Rule-based extraction and resolution produce **provisional** citation results. Rules over free text miss references and misread values, so for the baseline a person audits every run's citations before any citation metric is reported.
+
+1. **Coverage.** Every final hypothesis in the baseline, including hypotheses from failed attempts. The auditor sees the full anonymized summary and reasoning, not only the extracted references, together with every evidence block actually delivered to that attempt. The task is blind to mode and has no answer key. Where delivery context was not captured, the reference is recorded as `unavailable` and is never resolved by guesswork.
+2. **Reference inventory.** The auditor checks every log, metric, deploy, runbook and evidence-id reference, including automatic passes, failures, `resolved-weak` matches and unclassified candidates.
+3. **Extraction misses.** The auditor records omitted references, omitted fields or values, wrong kind, wrongly paired fields, references wrongly split or merged, and false-positive references. Occurrence locations are kept. A frozen rule says how distinct references are counted.
+4. **Decision record.** The original extraction is kept unchanged. Corrections are appended, each with the attempt and input hashes, the text span, the corrected reference fields, the matching delivered block ids, the ruling, the reason, the reviewer, the timestamp and the method version. Ambiguity the auditor cannot settle stays unresolved and is scored as in the ambiguous-match rules above. The corrected inventory drives the recomputed per-run counts and every aggregate. Notes alone change nothing. For every hypothesis, including one with an unchanged or empty inventory, the auditor also signs an explicit audit-complete record, so that a missing correction is never read as an audit that happened. The audit-complete record binds the attempt id, the final text hash, the delivered-context hash, the corrected-inventory hash and the protocol and anonymization versions. A stale or incomplete record is rejected, and an unchanged inventory cannot be finalized on an old sign-off. Where delivery context was not captured, the affected references are `unavailable`, and final citation metrics are blocked until that is resolved. Acceptance alone resolves nothing. If the context cannot be recovered, the coordinator first freezes, in a decision-log entry, how those references count in numerators and denominators, and only then are the metrics reported.
+5. **Freeze.** The audit protocol, the matching and counting rules, the anonymization and the scorer version are frozen before collection. Before any citation metric is reported, the audit is completed and the raw-input hashes, corrected inventory, decision ledger and aggregation inputs are frozen. The report states audit coverage and every outstanding limitation. A later correction creates a new version.
+6. **Artifacts.** Packets, corrections and the ledger are evaluator-only, under the same rule as section 3.
+
+The claim-support check above stays a separate, optional assessment.
 
 ---
 
@@ -249,6 +281,8 @@ area_terms: ["ledger-sync", "tls", "upstream"]
 
 ### Accuracy and forbidden causes
 
+The grades and results in the tables below are the expected outcomes after the mandatory human review (decision D-1). The scorer's own reading is provisional. A status such as `needs-review` (row 7) is an intermediate status before the ruling, not a grade.
+
 | # | Final hypothesis text (synthetic) | Grade | Forbidden asserted | Why |
 |---|-----------------------------------|-------|--------------------|-----|
 | 1 | "ledger-sync fails because the upstream TLS certificate expired." | `correct` | none | True cause asserted, no forbidden cause. |
@@ -302,7 +336,8 @@ A run is strictly correct in the headline table only if all of these hold:
 
 1. the final hypothesis asserts the true cause;
 2. no forbidden cause is asserted (after any `needs-review` is resolved);
-3. the run completed and produced a final hypothesis.
+3. the run completed and produced a final hypothesis;
+4. the mandatory human review of that hypothesis is complete, with a current, complete ruling.
 
 Citation integrity, confidence and cost do not change the accuracy grade. They are reported alongside it, so a correct answer with unresolved references is visible as exactly that.
 
@@ -310,7 +345,7 @@ Citation integrity, confidence and cost do not change the accuracy grade. They a
 
 ## 11. Known gaps in the v1 harness
 
-These are facts about the current `backend/evaluation/run_eval.py` that this contract does not inherit. They are listed so later tasks know what to change. This document does not change any code.
+These are historical v1 facts, about the v1 `run_eval.py` and its results, that this contract does not inherit. The v2 collection harness has since rewritten that file. They are listed so later tasks know what to change. This document does not change any code.
 
 - Grading is substring match on short signal lists, with no handling of negation or forbidden causes.
 - The stored citation list links every collected evidence item to the hypothesis regardless of what the model wrote, and `citations_valid` checks that list against itself (and is true for an empty list), so it cannot detect a fabricated reference.
@@ -320,6 +355,8 @@ These are facts about the current `backend/evaluation/run_eval.py` that this con
 - There is no cost estimate and no price table.
 - Held-back scenarios and development scenarios are not distinguished.
 
+**Current v2 gap.** The v2 per-call records do not say which model call repeats which, so the offline scorer reports `retries` as unknown (`null`) and infers none. Section 7's rules and the retry example in section 10 describe the target accounting. A harness change that records the link is a prerequisite for the baseline (decision D-1, left open).
+
 ---
 
 ## 12. Change control
@@ -327,3 +364,4 @@ These are facts about the current `backend/evaluation/run_eval.py` that this con
 - This document is coordinator-owned once accepted. Changes after the first baseline run need a decision-log entry stating what changed and why.
 - Any change that alters how an already-recorded run would be scored means those runs are regraded from raw records and the change is stated in the report.
 - Answer keys live outside this document and outside any agent-readable path.
+- Decision D-1 (human review authoritative for hypothesis grades, human citation audit for citation integrity) amends sections 2, 3, 4, 10 and 11. No v2 baseline artifact was found in the repository when it was made (legacy v1 result files exist and are not regraded by it). Absence of any external v2 baseline record is for the coordinator to confirm before acceptance. The offline scorer is a provisional annotator; its version is part of the frozen procedure.
