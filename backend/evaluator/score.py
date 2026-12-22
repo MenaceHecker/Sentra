@@ -2,9 +2,20 @@
 
     python -m evaluator.score run --records /abs/sweep-<id>.jsonl [...] --out-dir /abs/out [--scenarios <id> ...]
                                    [--evaluator-dir /abs/dir] [--decisions /abs/decisions.jsonl]
-                                   [--prices /abs/prices.json]
-    python -m evaluator.score decide --decisions /abs/decisions.jsonl --kind cause|citation --attempt <id>
+                                   [--rulings /abs/rulings.jsonl] [--prices /abs/prices.json]
+    python -m evaluator.score rule --rulings /abs/rulings.jsonl --packets /abs/score-<run>.cause-review.json
+                                   --attempt <id> --reviewer <name> --true-cause asserted|not_asserted|cannot_decide
+                                   --forbidden forbidden:0=<value> [forbidden:1=<value> ...]
+                                   --area yes|no|cannot_decide --other-claim yes|no [--other-claim-what "<text>"]
+                                   [--amounts-to none|true_cause|forbidden:<n>] --reason "<why>"
+                                   (--amounts-to is required with --other-claim yes)
+    python -m evaluator.score decide --decisions /abs/decisions.jsonl --kind citation --attempt <id>
                                    --item <item> --ruling <ruling> --reason "<why>" [--supersedes <decision id>]
+
+The grade of record for every hypothesis is a whole-hypothesis human ruling (docs/decision-log.md D-1). The
+wording rules only produce a provisional annotation. `run` writes one blind packet per hypothesis; `rule` records
+a ruling bound to the packet it was made from; a ruling that is incomplete or no longer matches the inputs is
+rejected and the run stays `needs-review`.
 
 Nothing here starts a backend, a database, an HTTP call or a model call, and nothing from the runtime is
 imported. The order of work is fixed: the requested scenarios are checked against the manifest, the records'
@@ -18,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 import time
 import uuid
@@ -29,6 +41,7 @@ from typing import Any
 from evaluation.selection import SelectionError, load_manifest, select_attempts
 
 from evaluator import score_records as sr
+from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.loader import REPO_ROOT, EvaluatorError, _read_strict_json, load_answer_keys
 
@@ -119,12 +132,13 @@ def _write_exclusive(directory: Path, name: str, payload: Any) -> str:
 def _cause_review(
     rows: list[dict[str, Any]], keys: dict[str, Any], by_id: dict[str, sr.Attempt]
 ) -> list[dict[str, Any]]:
-    """Anonymized copies of the final text for the runs that need a cause review, with the key the reviewer needs.
-    The original text stays in the scores file, unchanged."""
+    """One blind packet per hypothesis, whatever the wording rules thought of it and including text from a run that
+    failed. The packet holds the complete anonymized final text, never an excerpt, plus the key the reviewer needs
+    and the binding a ruling has to carry. The scorer's verdicts are not in it; only the sentences it wants a
+    second look at, as plain text, so the reviewer is not anchored. The original text stays in the scores file."""
     items = []
     for row in rows:
-        open_items = row["accuracy"]["open_review_items"]
-        if not open_items:
+        if row["accuracy"]["review"]["status"] == "not_required":
             continue
         attempt = by_id[row["attempt_id"]]
         inv = (attempt.finished or {}).get("investigation") or {}
@@ -132,31 +146,26 @@ def _cause_review(
         text = f"{hyp.get('summary') or ''}\n{hyp.get('reasoning') or ''}".strip()
         anonymized, replaced = text_rules.anonymize(text)
         key = keys[row["scenario_id"]]
-        flagged = []
-        for reading in row["accuracy"]["readings"]:
-            if reading["state"] in ("hedged", "ambiguous", "quoted"):
-                flagged.append(
-                    {
-                        "item": reading["cause"],
-                        "state": reading["state"],
-                        "sentence": text_rules.anonymize(reading["sentence"])[0],
-                    }
-                )
-        for sentence in row["accuracy"]["unmatched_causal_claims"]:
-            flagged.append(
-                {"item": "semantic", "state": "unmatched_causal_claim", "sentence": text_rules.anonymize(sentence)[0]}
-            )
+        provisional = row["accuracy"]["provisional"]
+        attention = [
+            text_rules.anonymize(r["sentence"])[0]
+            for r in provisional["readings"]
+            if r["state"] in ("hedged", "ambiguous", "quoted")
+        ]
+        attention += [text_rules.anonymize(sentence)[0] for sentence in provisional["unmatched_causal_claims"]]
         items.append(
             {
                 "attempt_id": row["attempt_id"],
                 "scenario_id": row["scenario_id"],
-                "review_items": open_items,
                 "final_text_anonymized": anonymized,
                 "anonymization_replacements": replaced,
-                "flagged": flagged,
+                "binding": row["accuracy"]["review"]["binding"],
+                "forbidden_items": [{"item": i, "label": label} for i, label in review.forbidden_items(key)],
+                "attention_sentences": list(dict.fromkeys(attention)),
                 "key": {
                     "true_cause": key.true_cause.model_dump(),
                     "forbidden_causes": [c.model_dump() for c in key.forbidden_causes],
+                    "unrelated_deploy_phrases": list(key.unrelated_deploy_phrases),
                     "area_terms": list(key.area_terms),
                     "rubric_requirements": list(key.rubric_requirements),
                     "origin_service": key.origin_service,
@@ -164,6 +173,8 @@ def _cause_review(
                 },
             }
         )
+    # The queue is ordered by how much the scorer flagged, so the hardest wording is read first.
+    items.sort(key=lambda item: (-len(item["attention_sentences"]), item["attempt_id"]))
     return items
 
 
@@ -217,23 +228,28 @@ def run(args: argparse.Namespace) -> int:
     decisions, history = sr.load_decisions(
         _outside_repo(args.decisions, want="file", what="the decisions file") if args.decisions else None
     )
+    try:
+        rulings, rulings_history = review.load_rulings(
+            _outside_repo(args.rulings, want="file", what="the rulings file") if args.rulings else None
+        )
+    except review.RulingFileError as exc:
+        raise sr.ScoreError(str(exc)) from None
     prices = _load_prices(args.prices)
     # 3. Only now the frozen keys.
     keyset = load_answer_keys(args.evaluator_dir, require_frozen=True)
     keys = {k.scenario_id: k for k in keyset.keys}
     by_id = {a.attempt_id: a for a in attempts}
     foreign = {a.attempt_id: sr.attempt_blocks(a).blocks for a in attempts}
-    ctx = sr.Context(keys=keys, keyset=keyset, decisions=decisions, prices=prices, foreign=foreign)
+    ctx = sr.Context(keys=keys, keyset=keyset, decisions=decisions, prices=prices, foreign=foreign, rulings=rulings)
     rows = [sr.score_attempt(a, ctx) for a in attempts]
 
     by_scenario: dict[str, Any] = {}
     for scenario in dict.fromkeys(r["scenario_id"] for r in rows):
         mine = [r for r in rows if r["scenario_id"] == scenario]
         grades = {r["accuracy"]["grade"] for r in mine if r["status"] == "completed"}
-        by_scenario[scenario] = {
-            **sr.aggregate(mine),
-            "completed_repeats_agree_on_grade": len(grades) <= 1 if grades else None,
-        }
+        # Repeats cannot be said to agree while any of them is still waiting for a ruling.
+        agree = None if "needs-review" in grades else (len(grades) <= 1 if grades else None)
+        by_scenario[scenario] = {**sr.aggregate(mine), "completed_repeats_agree_on_grade": agree}
     blockers = []
     if any(r["provenance"]["fixture_version_check"] != "match" for r in rows):
         blockers.append(
@@ -269,6 +285,11 @@ def run(args: argparse.Namespace) -> int:
         "findings": loaded.findings,
         "item8_completion_blockers": blockers,
         "decisions_history": history,
+        "review": {
+            "protocol_version": review.REVIEW_PROTOCOL_VERSION,
+            "grade_of_record": "whole-hypothesis human ruling only; the wording rules are provisional annotations",
+            "rulings_history": rulings_history,
+        },
         "price_table": None
         if prices is None
         else {
@@ -288,6 +309,7 @@ def run(args: argparse.Namespace) -> int:
             f"score-{run_id}.cause-review.json",
             {
                 "scorer_version": sr.SCORER_VERSION,
+                "review_protocol_version": review.REVIEW_PROTOCOL_VERSION,
                 "anonymization_version": text_rules.ANONYMIZATION_VERSION,
                 "items": cause,
             },
@@ -303,9 +325,13 @@ def run(args: argparse.Namespace) -> int:
         ),
     ]
     flagged = sum(1 for r in rows if r["flags"])
+    overall = scores["summary"]["overall"]["review"]
+    rejected = sum(r["accuracy"]["review"]["status"].startswith("rejected") for r in rows)
     print(
         f"scored {len(rows)} attempt(s); {flagged} flagged for written review; "
-        f"{len(cause)} need a cause review; {len(packets)} citation packet(s)"
+        f"{len(cause)} hypothesis review packet(s); {overall['pending_for_accuracy']} pending for accuracy, "
+        f"{overall['pending_for_false_cause']} pending for false-cause; {rejected} ruling(s) rejected; "
+        f"{len(packets)} citation packet(s)"
     )
     for name in written:
         print(f"wrote {name}")
@@ -357,6 +383,11 @@ def decide(args: argparse.Namespace) -> int:
     failed = False
     try:
         fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        # The mode above only applies when the file is created. An older, looser file is tightened on the
+        # descriptor itself before any review text goes in.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        os.fchmod(fd, 0o600)
         _write_all(fd, data)
     except OSError:
         failed = True
@@ -370,6 +401,96 @@ def decide(args: argparse.Namespace) -> int:
     return 0
 
 
+def rule(args: argparse.Namespace) -> int:
+    """Append one whole-hypothesis ruling, bound to the packet the reviewer was shown."""
+    attempt_id = args.attempt
+    if not review.HEX32.match(attempt_id) or not args.reason.strip() or len(args.reason) > 2000:
+        print("REFUSED: an attempt id and a reason are required")
+        return 2
+    candidate = Path(args.rulings)
+    if (
+        not candidate.is_absolute()
+        or not candidate.parent.is_dir()
+        or candidate.parent.resolve().is_relative_to(REPO_ROOT)
+    ):
+        print("REFUSED: the rulings file must be an absolute path outside the repository")
+        return 2
+    packets = _read_strict_json(_outside_repo(args.packets, want="file", what="the review packets"), "review packets")
+    packet = next(
+        (p for p in packets.get("items", []) if isinstance(p, dict) and p.get("attempt_id") == attempt_id), None
+    )
+    if packet is None:
+        print("REFUSED: that attempt has no packet in the review packets file")
+        return 2
+    forbidden: dict[str, str] = {}
+    for pair in args.forbidden:
+        item, _, value = pair.partition("=")
+        if item in forbidden:
+            print("REFUSED: a forbidden cause was ruled on twice")
+            return 2
+        forbidden[item] = value
+    try:
+        _, existing = review.load_rulings(
+            _outside_repo(args.rulings, want="file", what="the rulings file") if candidate.exists() else None
+        )
+    except review.RulingFileError as exc:
+        raise sr.ScoreError(str(exc)) from None
+    made = args.other_claim == "yes"
+    # A claim the reviewer reports must be mapped by the reviewer. Defaulting it to "none" would quietly make
+    # the judgment for them.
+    if made and args.amounts_to is None:
+        print("REFUSED: --other-claim yes needs an explicit --amounts-to (none, true_cause or forbidden:<n>)")
+        return 2
+    if not made and args.amounts_to not in (None, "none"):
+        print("REFUSED: --amounts-to only applies when --other-claim is yes")
+        return 2
+    ruling = {
+        "ruling_id": uuid.uuid4().hex,
+        "seq": len(existing) + 1,
+        "attempt_id": attempt_id,
+        "scenario_id": packet["scenario_id"],
+        "true_cause": args.true_cause,
+        "forbidden": forbidden,
+        "area": args.area,
+        "other_causal_claim": {
+            "made": made,
+            "description": (args.other_claim_what or "").strip() if made else "",
+            "amounts_to": args.amounts_to if made else "none",
+        },
+        "reason": args.reason.strip(),
+        "reviewer": args.reviewer.strip(),
+        "reviewed_at": datetime.now(UTC).isoformat(),
+        "protocol_version": review.REVIEW_PROTOCOL_VERSION,
+        "binding": packet["binding"],
+    }
+    items = [entry["item"] for entry in packet["forbidden_items"]]
+    problems = review.incomplete_problems(ruling, items)
+    if problems:
+        print("REFUSED: the ruling is incomplete or not valid: " + ", ".join(problems))
+        return 2
+    data = (json.dumps(ruling, sort_keys=True) + "\n").encode()
+    fd = -1
+    failed = False
+    try:
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        # The mode above only applies when the file is created. An older, looser file is tightened on the
+        # descriptor itself before any review text goes in.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        os.fchmod(fd, 0o600)
+        _write_all(fd, data)
+    except OSError:
+        failed = True
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if failed:
+        print("REFUSED: the ruling could not be appended")
+        return 1
+    print(f"recorded ruling {ruling['ruling_id']} (line {ruling['seq']})")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m evaluator.score", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -379,10 +500,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--scenarios", nargs="+", default=None)
     r.add_argument("--evaluator-dir", default=None)
     r.add_argument("--decisions", default=None)
+    r.add_argument("--rulings", default=None)
     r.add_argument("--prices", default=None)
+    w = sub.add_parser("rule")
+    w.add_argument("--rulings", required=True)
+    w.add_argument("--packets", required=True)
+    w.add_argument("--attempt", required=True)
+    w.add_argument("--reviewer", required=True)
+    w.add_argument("--true-cause", required=True, choices=list(review.ASSERTION))
+    w.add_argument("--forbidden", nargs="+", required=True)
+    w.add_argument("--area", required=True, choices=list(review.AREA))
+    w.add_argument("--other-claim", required=True, choices=["yes", "no"])
+    w.add_argument("--other-claim-what", default=None)
+    w.add_argument("--amounts-to", default=None)
+    w.add_argument("--reason", required=True)
     d = sub.add_parser("decide")
     d.add_argument("--decisions", required=True)
-    d.add_argument("--kind", choices=["cause", "citation"], required=True)
+    d.add_argument("--kind", choices=["citation"], required=True)
     d.add_argument("--attempt", required=True)
     d.add_argument("--item", required=True)
     d.add_argument("--ruling", required=True)
@@ -390,7 +524,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     d.add_argument("--supersedes", default=None)
     args = parser.parse_args(argv)
     try:
-        return run(args) if args.command == "run" else decide(args)
+        return {"run": run, "rule": rule, "decide": decide}[args.command](args)
     except (sr.ScoreError, EvaluatorError) as exc:
         print(f"REFUSED: {exc}")
         return 1
