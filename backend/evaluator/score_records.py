@@ -21,10 +21,11 @@ from typing import Any
 from evaluation.records import RecordError, read_records
 
 from evaluator import score_citations as cites
+from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "1"
+SCORER_VERSION = "2"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
@@ -265,23 +266,13 @@ def _check_links(loaded: Loaded, by_id: dict[str, Attempt]) -> None:
 # ---------------------------------------------------------------------------
 
 CITATION_RULINGS = {"resolved", "unresolved", "cannot_decide"}
-CAUSE_ITEM = re.compile(r"^(?:true_cause|semantic|forbidden:\d+)$")
 REF_ITEM = re.compile(r"^(?:log|metric|deploy|runbook|unclassified)-[0-9a-f]{10}$")
-FORBIDDEN_RULING = re.compile(r"^forbidden:\d+$")
 
 
 def ruling_allowed(kind: str, item: str, ruling: str) -> bool:
-    """Whether a ruling makes sense for the item it is about. A semantic review can name the forbidden cause a
-    paraphrase belongs to; a cause item can only be asserted or not."""
-    if kind == "citation":
-        return bool(REF_ITEM.match(item)) and ruling in CITATION_RULINGS
-    if kind != "cause" or not CAUSE_ITEM.match(item):
-        return False
-    if item == "semantic":
-        return ruling in {"true_cause", "reviewed_no_additional_cause", "cannot_decide"} or bool(
-            FORBIDDEN_RULING.match(ruling)
-        )
-    return ruling in {"asserted", "not_asserted", "cannot_decide"}
+    """Whether a per-item decision makes sense. Only citation decisions are per item. Cause grading is a
+    whole-hypothesis ruling (score_review.py), so a per-item cause decision is refused rather than ignored."""
+    return kind == "citation" and bool(REF_ITEM.match(item)) and ruling in CITATION_RULINGS
 
 
 def load_decisions(path: Path | None) -> tuple[dict[tuple[str, str], dict[str, Any]], list[dict[str, Any]]]:
@@ -331,6 +322,8 @@ class Context:
     decisions: dict[tuple[str, str], dict[str, Any]]
     prices: dict[str, Any] | None
     foreign: dict[str, list[cites.Block]]  # attempt id -> blocks it was delivered
+    # attempt id -> its latest whole-hypothesis ruling, exactly as filed (it is validated when graded)
+    rulings: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _parse_raw(text: str) -> tuple[str, str]:
@@ -370,6 +363,73 @@ def _decision(ctx: Context, attempt_id: str, item: str) -> dict[str, Any] | None
 
 
 def grade_causes(attempt_id: str, text: str, key: AnswerKey, ctx: Context, *, usable: bool) -> dict[str, Any]:
+    """The cause grade for one attempt (docs/decision-log.md D-1).
+
+    The grade of record comes from a complete, current whole-hypothesis ruling and from nothing else. The
+    wording rules below only produce a provisional annotation, kept beside it. A run that finished with an
+    answer and has no accepted ruling has no grade: it is `needs-review`. A run that failed, timed out or gave
+    no answer is `incorrect` whatever a ruling says; its text, if any, is still reviewed for forbidden causes."""
+    provisional = _provisional_reading(text, key)
+    labelled = review.forbidden_items(key)
+    items = [item for item, _ in labelled]
+    has_text = bool(text.strip())
+    binding = review.expected_binding(
+        attempt_id,
+        text,
+        key,
+        keys_version=getattr(ctx.keyset, "keys_version", None),
+        anonymization_version=text_rules.ANONYMIZATION_VERSION,
+    )
+    status, problems, stale = "not_required", [], []
+    record: dict[str, Any] | None = None
+    ruling_id = None
+    if has_text:
+        ruling = ctx.rulings.get(attempt_id)
+        if ruling is None:
+            status = "pending"
+        else:
+            check = review.check_ruling(ruling, items, binding)
+            status, problems, stale = check.status, check.problems, check.stale
+            ruling_id = ruling.get("ruling_id") if isinstance(ruling, dict) else None
+            if status == "ruled":
+                record = review.readings_from_ruling(ruling, labelled)
+
+    true_asserted = record["true_cause_asserted"] if record else False
+    forbidden_asserted = list(record["forbidden_asserted"]) if record else []
+    area_named = record["area_named"] if record else None
+    if not usable:
+        grade = "incorrect"
+    elif record is None:
+        grade = "needs-review"
+    elif forbidden_asserted:
+        grade = "incorrect"
+    elif true_asserted:
+        grade = "correct"
+    else:
+        grade = "partial" if area_named else "incorrect"
+    awaiting = status in ("pending", "rejected_incomplete", "rejected_stale")
+    return {
+        "grade": grade,
+        "grade_of_record": grade if (record is not None or not usable) else None,
+        "true_cause_asserted": true_asserted if record else None,
+        "forbidden_asserted": forbidden_asserted,
+        "area_named": area_named,
+        "open_review_items": ["whole_hypothesis"] if awaiting else [],
+        "review": {
+            "status": status,
+            "problems": problems,
+            "stale_fields": stale,
+            "ruling_id": ruling_id,
+            "binding": binding,
+            "protocol_version": review.REVIEW_PROTOCOL_VERSION,
+        },
+        "provisional": provisional,
+    }
+
+
+def _provisional_reading(text: str, key: AnswerKey) -> dict[str, Any]:
+    """The wording rules' reading of the text. It is an annotation for ordering the review queue and for
+    counting how often it disagrees with the ruling. It is never a grade."""
     all_phrases = (
         list(key.true_cause.match)
         + [p for c in key.forbidden_causes for p in c.match]
@@ -380,76 +440,48 @@ def grade_causes(attempt_id: str, text: str, key: AnswerKey, ctx: Context, *, us
     if key.unrelated_deploy_phrases:
         forbidden.append(("unrelated deploy", text_rules.read_cause(text, key.unrelated_deploy_phrases, all_phrases)))
     unmatched = text_rules.unmatched_causal_claims(text, all_phrases)
-    semantic = _decision(ctx, attempt_id, "semantic")
-
-    open_items: list[str] = []
+    attention: list[str] = []
     notes: list[dict[str, Any]] = []
 
-    def resolve_pending(item: str, reading: text_rules.CauseReading, *, forbidden_cause: bool) -> bool:
-        """Whether the cause counts as asserted. Hedged and quoted candidates wait for a human; with no ruling a
-        forbidden cause counts as asserted (section 3) and the true cause does not."""
+    def counts_as_asserted(item: str, reading: text_rules.CauseReading, *, forbidden_cause: bool) -> bool:
         if reading.asserted:
-            # A definite assertion settles the grade, but a quoted mention beside it still needs the section 3
-            # check that the agent did not adopt it, so the run is not closed without a human.
-            if any(c.state == "quoted" for c in reading.candidates) and _decision(ctx, attempt_id, item) is None:
-                open_items.append(item)
+            if any(c.state == "quoted" for c in reading.candidates):
+                attention.append(item)
             return True
         if not reading.pending:
             return False
-        ruling = _decision(ctx, attempt_id, item)
-        if ruling is None:
-            open_items.append(item)
-            return forbidden_cause
-        if ruling["ruling"] == "asserted":
-            return True
-        if ruling["ruling"] == "not_asserted":
-            return False
-        return forbidden_cause  # cannot_decide: the conservative reading
+        attention.append(item)
+        return forbidden_cause  # undecided: the conservative reading (section 3)
 
-    true_asserted = resolve_pending("true_cause", true_reading, forbidden_cause=False)
+    true_asserted = counts_as_asserted("true_cause", true_reading, forbidden_cause=False)
     forbidden_asserted: list[str] = []
-    forbidden_definite: list[str] = []
+    definite: list[str] = []
     for index, (label, reading) in enumerate(forbidden):
-        if resolve_pending(f"forbidden:{index}", reading, forbidden_cause=True):
+        if counts_as_asserted(f"forbidden:{index}", reading, forbidden_cause=True):
             forbidden_asserted.append(label)
         if reading.asserted:
-            forbidden_definite.append(label)
+            definite.append(label)
         for c in reading.candidates:
             notes.append({"cause": f"forbidden:{index}", "state": c.state, "sentence": c.sentence, "reason": c.reason})
     for c in true_reading.candidates:
         notes.append({"cause": "true_cause", "state": c.state, "sentence": c.sentence, "reason": c.reason})
     if unmatched:
-        ruling = semantic["ruling"] if semantic else None
-        named = int(ruling.partition(":")[2]) if ruling and FORBIDDEN_RULING.match(ruling) else -1
-        if ruling == "true_cause":
-            true_asserted = True
-        elif 0 <= named < len(forbidden):
-            if forbidden[named][0] not in forbidden_asserted:
-                forbidden_asserted.append(forbidden[named][0])
-        elif ruling != "reviewed_no_additional_cause":
-            # No ruling, "cannot_decide", or a cause that does not exist: the unknown claim is still unresolved.
-            open_items.append("semantic")
+        attention.append("semantic")
     area = text_rules.has_phrase(text, list(key.area_terms))
-
-    def grade() -> str:
-        if forbidden_asserted:
-            return "incorrect"
-        if true_asserted:
-            return "correct"
-        return "partial" if area else "incorrect"
-
-    provisional = grade()
-    final = "needs-review" if open_items else provisional
-    if not usable:
-        final = provisional = "incorrect"
+    if forbidden_asserted:
+        grade = "incorrect"
+    elif true_asserted:
+        grade = "correct"
+    else:
+        grade = "partial" if area else "incorrect"
     return {
-        "grade": final,
-        "provisional_grade": provisional,
+        "label": "provisional",
+        "grade": grade,
         "true_cause_asserted": true_asserted,
         "forbidden_asserted": forbidden_asserted,
-        "forbidden_asserted_without_review": forbidden_definite,
+        "forbidden_asserted_without_review": definite,
         "area_named": area,
-        "open_review_items": open_items if usable else [],
+        "attention_items": attention,
         "readings": notes,
         "unmatched_causal_claims": unmatched,
     }
@@ -755,6 +787,8 @@ def score_attempt(attempt: Attempt, ctx: Context) -> dict[str, Any]:
         flags.append("high_confidence_error")
     if causes["open_review_items"]:
         flags.append("needs_cause_review")
+    if causes["review"]["status"] in ("rejected_incomplete", "rejected_stale"):
+        flags.append("ruling_rejected")
     if citations.get("refs_pending_review") or any(r.get("needs_review") for r in citations.get("refs", [])):
         flags.append("needs_citation_review")
     if raw_mismatch:
@@ -771,7 +805,8 @@ def score_attempt(attempt: Attempt, ctx: Context) -> dict[str, Any]:
         "failure_reason": None if completed else attempt.status,
         "has_hypothesis": bool(text),
         "accuracy": causes,
-        "strictly_correct": grade == "correct",
+        # No verdict until there is one: a run awaiting its ruling is neither correct nor not-correct.
+        "strictly_correct": None if grade == "needs-review" else grade == "correct",
         "comparison_status": comparison,
         "citations": citations,
         "confidence": confidence,
@@ -797,6 +832,8 @@ def _percentile(values: list[int], p: float) -> int | None:
 
 
 def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Every run stays in every denominator. A figure that depends on a ruling is withheld (None) until every
+    ruling it needs is in, and the pending counts are reported beside it (docs/decision-log.md D-1)."""
     n = len(rows)
     succeeded = [r for r in rows if r["status"] == "completed"]
     times = [
@@ -808,6 +845,19 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if r["status"] != "completed" and isinstance(r["latency"].get("to_completion_ms"), int)
     ]
     with_hyp = [r for r in rows if r["has_hypothesis"]]
+    reviews = [r["accuracy"]["review"]["status"] for r in rows]
+    # Accuracy needs a ruling for every run that finished with an answer. The false-cause figure also needs one
+    # for any failed run that produced text, because that text can still assert a forbidden cause.
+    accuracy_pending = sum(
+        r["status"] == "completed" and r["has_hypothesis"] and r["accuracy"]["grade_of_record"] is None for r in rows
+    )
+    false_cause_pending = sum(r["accuracy"]["review"]["status"] in _AWAITING for r in rows)
+    accuracy_final = accuracy_pending == 0
+    false_cause_final = false_cause_pending == 0
+
+    def final(value: Any, ok: bool) -> Any:
+        return value if ok else None
+
     # Accuracy by confidence follows the same provenance rule as the headline: verified runs in one table, the
     # rest in a provisional one.
     by_conf: dict[str, dict[str, int]] = {}
@@ -817,34 +867,60 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
             table = by_conf if r["comparison_status"] == "verified" else by_conf_provisional
             bucket = table.setdefault(r["confidence"]["value"], {"n": 0, "correct": 0})
             bucket["n"] += 1
-            bucket["correct"] += r["strictly_correct"]
+            bucket["correct"] += r["strictly_correct"] is True
     costs = [r["cost"]["cost"] for r in rows]
     tokens = [
         r["usage"].get("prompt_tokens_known", 0) + r["usage"].get("completion_tokens_known", 0)
         for r in rows
         if r["usage"].get("available")
     ]
+    compared = [r for r in rows if r["accuracy"]["review"]["status"] == "ruled"]
     return {
         "n": n,
         "reruns": sum(1 for r in rows if r["rerun_of"]),
         "status_counts": _counts(r["status"] for r in rows),
         "grades": _counts(r["accuracy"]["grade"] for r in rows),
+        "review": {
+            "status_counts": _counts(reviews),
+            "needs_ruling": sum(r["accuracy"]["review"]["status"] != "not_required" for r in rows),
+            "pending_for_accuracy": accuracy_pending,
+            "pending_for_false_cause": false_cause_pending,
+            "accuracy_final": accuracy_final,
+            "false_cause_final": false_cause_final,
+        },
         # Only runs whose fixture and rubric versions were checked count towards a headline; the others are
         # provisional until their versions can be verified.
-        "strictly_correct": sum(r["strictly_correct"] and r["comparison_status"] == "verified" for r in rows),
-        "strictly_correct_provisional": sum(
-            r["strictly_correct"] and r["comparison_status"] != "verified" for r in rows
+        "strictly_correct": final(
+            sum(r["strictly_correct"] is True and r["comparison_status"] == "verified" for r in rows), accuracy_final
+        ),
+        "strictly_correct_provisional": final(
+            sum(r["strictly_correct"] is True and r["comparison_status"] != "verified" for r in rows), accuracy_final
         ),
         "comparison_status": _counts(r["comparison_status"] for r in rows),
-        "partial": sum(r["accuracy"]["grade"] == "partial" for r in rows),
+        "partial": final(sum(r["accuracy"]["grade"] == "partial" for r in rows), accuracy_final),
         "needs_cause_review": sum(bool(r["accuracy"]["open_review_items"]) for r in rows),
-        "false_cause_runs": sum(bool(r["accuracy"]["forbidden_asserted"]) for r in rows),
+        "false_cause_runs": final(sum(bool(r["accuracy"]["forbidden_asserted"]) for r in rows), false_cause_final),
+        # The automatic readings stay on each run as annotations. They are not totalled here: a total of
+        # unreviewed readings would read as a result. This only counts where a ruling and the rules disagreed.
+        "provisional_vs_ruling": {
+            "runs_compared": len(compared),
+            # A failed run is incorrect whatever anyone reads in it, so only usable runs can disagree on grade.
+            "grade_differs": sum(
+                r["status"] == "completed" and r["accuracy"]["provisional"]["grade"] != r["accuracy"]["grade"]
+                for r in compared
+            ),
+            "forbidden_differs": sum(
+                sorted(r["accuracy"]["provisional"]["forbidden_asserted"])
+                != sorted(r["accuracy"]["forbidden_asserted"])
+                for r in compared
+            ),
+        },
         "citation_results": _counts(r["citations"]["result"] for r in rows),
         "runs_with_a_hypothesis": len(with_hyp),
         "confidence_states": _counts(r["confidence"]["state"] for r in rows),
-        "accuracy_by_stated_confidence": by_conf,
-        "accuracy_by_stated_confidence_provisional": by_conf_provisional,
-        "overconfident_wrong": sum("high_confidence_error" in r["flags"] for r in rows),
+        "accuracy_by_stated_confidence": final(by_conf, accuracy_final),
+        "accuracy_by_stated_confidence_provisional": final(by_conf_provisional, accuracy_final),
+        "overconfident_wrong": final(sum("high_confidence_error" in r["flags"] for r in rows), accuracy_final),
         "latency_successful_ms": {
             "n": len(times),
             "median": statistics.median(times) if times else None,
@@ -856,6 +932,9 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "cost_known": sum(c is not None for c in costs),
         "cost_total_rows": n,
     }
+
+
+_AWAITING = ("pending", "rejected_incomplete", "rejected_stale")
 
 
 def _counts(values: Any) -> dict[str, int]:
