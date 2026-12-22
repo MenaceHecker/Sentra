@@ -1,7 +1,7 @@
 # Sentra 2.0 benchmark method
 
 > Status: draft contract, written before any v2 baseline run. Changes after the first baseline run need a decision-log entry.
-> Amendment proposed under decision D-1 (see [`decision-log.md`](decision-log.md)): human review authoritative for accuracy and forbidden-cause grades and for citation integrity. It takes effect when the coordinator accepts D-1; record the acceptance date there and here. See section 12 for the status of baseline records.
+> Amendment accepted under decision D-1 on 22 December 2026 (see [`decision-log.md`](decision-log.md)): human review authoritative for accuracy and forbidden-cause grades and for citation integrity. See section 12 for the status of baseline records.
 > Applies to: Mode A (baseline), Mode B (LangGraph), Mode C (crew). Related: [`plans.md`](plans.md), [`../AGENTS.md`](../AGENTS.md)
 
 This document fixes how one investigation run is scored, so results cannot drift to suit a design. It defines the metrics only. It contains no real scenario answers; every example below is synthetic and uses made-up services and causes.
@@ -364,4 +364,4 @@ These are historical v1 facts, about the v1 `run_eval.py` and its results, that 
 - This document is coordinator-owned once accepted. Changes after the first baseline run need a decision-log entry stating what changed and why.
 - Any change that alters how an already-recorded run would be scored means those runs are regraded from raw records and the change is stated in the report.
 - Answer keys live outside this document and outside any agent-readable path.
-- Decision D-1 (human review authoritative for hypothesis grades, human citation audit for citation integrity) amends sections 2, 3, 4, 10 and 11. No v2 baseline artifact was found in the repository when it was made (legacy v1 result files exist and are not regraded by it). Absence of any external v2 baseline record is for the coordinator to confirm before acceptance. The offline scorer is a provisional annotator; its version is part of the frozen procedure.
+- Decision D-1 (human review authoritative for hypothesis grades, human citation audit for citation integrity) amends sections 2, 3, 4, 10 and 11. No v2 baseline artifact was found in the repository when it was made (legacy v1 result files exist and are not regraded by it). The coordinator confirmed on 22 December 2026 that no external v2 baseline record exists. The offline scorer is a provisional annotator; its version is part of the frozen procedure.
