@@ -1,0 +1,13 @@
+# Sentra 2.0 decision log
+
+> Coordinator-owned. Record every choice that affects comparability (metric rules, scenario selection, prompt freeze). Each entry says what was decided, why, and what it changes.
+
+## D-1: Human review is authoritative for the baseline
+
+- **Status:** proposed, awaiting coordinator acceptance.
+- **Decision:** For the Mode A baseline, every final hypothesis gets a whole-hypothesis blind human review, and every run's citations get a human audit. The rule-based scorer is a provisional annotator: its readings are kept next to the rulings, labelled provisional, and never feed headline accuracy, the false-cause rate or citation integrity on their own. A run that failed or produced no final hypothesis stays `incorrect` and needs no ruling to establish that, but any hypothesis text such a run did produce still gets the cause review and the citation audit.
+- **Why:** The scorer's wording and citation rules went through sixteen review rounds, and each round found new phrasings that changed a result without reaching review (a negation scoped to one word, a causal verb outside the marker list, metric values read as times or versions). Rules over free text cannot be made safe against every phrasing. A missed pattern should cost a review, never silently change a grade, and for a 30-run baseline reviewing everything is affordable.
+- **Changes:** `docs/benchmark-method.md` status line and sections 2, 3, 4, 10, 11 and 12 (amended). A complete ruling, including a judgment on the named service or area, and an input binding (attempt, scenario, key content hash and versions) are required, stale or incomplete rulings are rejected, and review artifacts stay evaluator-only. Implementation is a follow-up task (Task A) on the scorer.
+- **Not changed:** the approval gate, every investigator path, the answer-key isolation rule, the model-call ceiling and the held-back protection.
+- **Left open:** `retries` is reported as unknown (`null`) because the harness records do not link a retry to the call it repeats (benchmark-method.md section 11). TASKS.md item 10 needs retries to be identifiable, so a separate harness change is a prerequisite for the baseline. It is not part of Task A.
+- **Comparability:** no v2 baseline artifact was found in the repository (legacy v1 result files exist and are not regraded by this). The coordinator confirms that no external v2 baseline record exists before accepting. The final metrics are withheld until every required review is done, and every run stays in the denominators. The review protocol, the anonymization rule and the scorer version are frozen before collection. Any later change needs a new entry.
