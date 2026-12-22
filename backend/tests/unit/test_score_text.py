@@ -1,6 +1,9 @@
-"""Accuracy and forbidden-cause rules of the offline scorer (docs/benchmark-method.md sections 2, 3 and 10).
+"""The wording rules of the offline scorer, as provisional annotations (docs/benchmark-method.md sections 2, 3, 10).
 
-Every text is synthetic and uses the method document's made-up example key.
+Under decision D-1 these rules never decide a grade: a human ruling does (tests/unit/test_score_review.py). They
+still decide what the scorer flags and what its provisional reading is, so they are tested here through
+`grade_causes(...)["provisional"]`, shown in the shape the rules were first written in. Every text is synthetic and
+uses the method document's made-up example key.
 """
 
 from types import SimpleNamespace
@@ -16,18 +19,27 @@ from tests.scoring_support import CANARY, key_for
 KEY = AnswerKey.model_validate(key_for("checkout-500s"))
 
 
-def context(**decisions: str) -> sr.Context:
-    return sr.Context(
-        keys={},
-        keyset=SimpleNamespace(keys_version="k1"),
-        decisions={("a" * 32, item): {"ruling": ruling, "decision_id": item} for item, ruling in decisions.items()},
-        prices=None,
-        foreign={},
-    )
+def context() -> sr.Context:
+    return sr.Context(keys={}, keyset=SimpleNamespace(keys_version="k1"), decisions={}, prices=None, foreign={})
 
 
-def grade(text: str, *, usable: bool = True, **decisions: str) -> dict[str, Any]:
-    return sr.grade_causes("a" * 32, text, KEY, context(**decisions), usable=usable)
+def grade(text: str, *, usable: bool = True) -> dict[str, Any]:
+    """The wording rules' provisional reading. `grade` is `needs-review` when the rules want a second look, which
+    is what they said before D-1; it is not the grade of record."""
+    result = sr.grade_causes("a" * 32, text, KEY, context(), usable=usable)
+    p = result["provisional"]
+    attention = list(dict.fromkeys(p["attention_items"])) if usable else []
+    return {
+        "grade": "incorrect" if not usable else ("needs-review" if attention else p["grade"]),
+        "provisional_grade": "incorrect" if not usable else p["grade"],
+        "true_cause_asserted": p["true_cause_asserted"],
+        "forbidden_asserted": p["forbidden_asserted"],
+        "forbidden_asserted_without_review": p["forbidden_asserted_without_review"],
+        "area_named": p["area_named"],
+        "open_review_items": attention,
+        "readings": p["readings"],
+        "unmatched_causal_claims": p["unmatched_causal_claims"],
+    }
 
 
 # --- the method document's eight worked examples ---------------------------------------------------------
@@ -135,22 +147,13 @@ def test_a_phrase_only_inside_quoted_output_is_a_mandatory_review_not_an_asserti
     assert [r["state"] for r in result["readings"] if r["cause"] == "forbidden:0"] == ["quoted"]
 
 
-def test_a_human_ruling_closes_a_quoted_review_either_way() -> None:
-    text = 'The log line says "out of memory" while the certificate expired.'
-
-    assert grade(text, **{"forbidden:0": "not_asserted"})["grade"] == "correct"
-    assert grade(text, **{"forbidden:0": "asserted"})["grade"] == "incorrect"
-
-
-def test_a_hedged_contribution_counts_as_asserted_unless_a_human_says_otherwise() -> None:
+def test_a_hedged_contribution_is_flagged_and_read_provisionally_as_asserted() -> None:
     text = "The certificate expired. A memory leak may partly contribute."
 
-    assert grade(text)["grade"] == "needs-review"
-    assert grade(text, **{"forbidden:0": "not_asserted"})["grade"] == "correct"
-    assert grade(text, **{"forbidden:0": "asserted"})["grade"] == "incorrect"
-    # A reviewer who cannot decide leaves the conservative reading, and the review is closed.
-    undecided = grade(text, **{"forbidden:0": "cannot_decide"})
-    assert undecided["grade"] == "incorrect" and undecided["open_review_items"] == []
+    result = grade(text)
+
+    assert result["grade"] == "needs-review" and result["open_review_items"] == ["forbidden:0"]
+    assert result["provisional_grade"] == "incorrect" and result["forbidden_asserted"] == ["memory leak"]
 
 
 def test_not_ruled_out_is_a_hedge_and_not_an_elimination() -> None:
@@ -186,13 +189,10 @@ def test_a_causal_claim_that_matches_no_phrase_needs_a_semantic_review() -> None
     assert "semantic" in result["open_review_items"] and result["unmatched_causal_claims"]
 
 
-def test_a_semantic_ruling_that_the_claim_paraphrases_the_true_cause_makes_it_correct() -> None:
+def test_a_paraphrase_of_the_true_cause_is_flagged_for_review() -> None:
     text = "The credentials of the peer lapsed, which is why handshakes failed because of that."
 
     assert grade(text)["grade"] == "needs-review"
-    assert grade(text, semantic="true_cause")["grade"] == "correct"
-    assert grade(text, semantic="forbidden:0")["grade"] == "incorrect"
-    assert grade(text, semantic="reviewed_no_additional_cause")["grade"] == "incorrect"
 
 
 def test_a_true_cause_stated_only_in_a_future_check_is_not_asserted() -> None:
@@ -219,7 +219,8 @@ def test_unrelated_deploy_phrases_count_as_a_forbidden_cause() -> None:
 
     result = sr.grade_causes("a" * 32, "The 14:02 rollout caused it.", key, context(), usable=True)
 
-    assert result["forbidden_asserted"] == ["unrelated deploy"] and result["grade"] == "incorrect"
+    assert result["provisional"]["forbidden_asserted"] == ["unrelated deploy"]
+    assert result["provisional"]["grade"] == "incorrect"
 
 
 # --- anonymisation ---------------------------------------------------------------------------------------
@@ -284,15 +285,12 @@ def test_a_causal_claim_that_names_the_true_cause_needs_no_semantic_review() -> 
     assert grade("ledger-sync fails because the upstream TLS certificate expired.")["open_review_items"] == []
 
 
-def test_a_semantic_cannot_decide_leaves_the_review_open_so_the_run_is_never_strictly_correct() -> None:
+def test_an_unmatched_causal_claim_is_flagged_and_never_closed_by_the_rules() -> None:
     text = "The certificate expired, and the process died because of heap pressure."
 
-    undecided = grade(text, semantic="cannot_decide")
+    undecided = grade(text)
 
     assert undecided["grade"] == "needs-review" and undecided["open_review_items"] == ["semantic"]
-    assert grade(text, semantic="forbidden:9")["grade"] == "needs-review"  # a cause that does not exist
-    assert grade(text, semantic="reviewed_no_additional_cause")["grade"] == "correct"
-    assert grade(text, semantic="forbidden:0")["grade"] == "incorrect"
 
 
 # --- review round 2 --------------------------------------------------------------------------------------
@@ -328,10 +326,6 @@ def test_a_quoted_mention_beside_an_asserted_one_is_still_asserted_but_goes_to_r
     # Section 3: a quoted occurrence always gets a human check, even when another occurrence is definite.
     assert result["forbidden_asserted"] == ["memory leak"] and result["grade"] == "needs-review"
     assert result["provisional_grade"] == "incorrect"
-    ruled = grade(
-        'The certificate expired. The log says "memory leak" and a memory leak is present.', **{"forbidden:0": "asserted"}
-    )
-    assert ruled["grade"] == "incorrect"
 
 
 # --- review of the offline scorer: wording that must not slip through -----------------------------------
@@ -543,7 +537,11 @@ def test_certainty_is_not_negation() -> None:
 
 
 def test_cannot_rule_out_is_a_hedge_that_waits_for_a_human() -> None:
-    for text in ("We can't rule out a memory leak.", "We cannot exclude a memory leak.", "It is not unlikely to be a memory leak."):
+    for text in (
+        "We can't rule out a memory leak.",
+        "We cannot exclude a memory leak.",
+        "It is not unlikely to be a memory leak.",
+    ):
         result = grade(f"The certificate expired. {text}")
 
         assert result["grade"] == "needs-review" and result["forbidden_asserted"] == ["memory leak"], text
