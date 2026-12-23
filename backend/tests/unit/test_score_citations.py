@@ -609,7 +609,9 @@ def test_a_metric_window_does_not_hide_a_fabricated_quoted_message() -> None:
 
 
 def test_prerelease_and_four_part_versions_are_compared_whole() -> None:
-    rc1 = attempt(blocks=["TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3-rc1 at=10:00:30 by=bot"])
+    rc1 = attempt(
+        blocks=["TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3-rc1 at=10:00:30 by=bot"]
+    )
 
     assert score("The release v1.2.3-rc2 broke it.", rc1)["result"] == "fail"
     assert score("The release v1.2.3-rc1 broke it.", rc1)["result"] == "pass"
@@ -618,14 +620,18 @@ def test_prerelease_and_four_part_versions_are_compared_whole() -> None:
 
 
 def test_an_id_inside_a_quoted_log_message_is_not_a_second_deploy_citation() -> None:
-    logged = attempt(blocks=["TYPE: log\nSERVICE: s\nCOUNT: 1\nDATA:\n  [10:02:11] ERROR: deploy a1b2c3d4 caused failures"])
+    logged = attempt(
+        blocks=["TYPE: log\nSERVICE: s\nCOUNT: 1\nDATA:\n  [10:02:11] ERROR: deploy a1b2c3d4 caused failures"]
+    )
     result = score('The log says "deploy a1b2c3d4 caused failures".', logged)
 
     assert result["result"] == "pass" and all(r["kind"] != "deploy" for r in result["refs"])
 
 
 def test_a_deploy_version_must_match_whole_not_as_a_prefix_of_a_longer_one() -> None:
-    longer = attempt(blocks=["TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.30 at=10:00:30 by=bot"])
+    longer = attempt(
+        blocks=["TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.30 at=10:00:30 by=bot"]
+    )
 
     assert score("The release v1.2.3 broke it.", longer)["result"] == "fail"
     assert score("The release v1.2.30 broke it.", longer)["result"] == "pass"
@@ -640,7 +646,8 @@ def test_a_backwards_runbook_range_does_not_resolve() -> None:
 
 def test_a_log_timestamp_beside_a_metric_window_is_still_checked() -> None:
     result = score(
-        'handshake_errors covers 10:00 to 10:10 and log timestamp 10:07:45 says "handshake failed: certificate has expired".'
+        "handshake_errors covers 10:00 to 10:10 and log timestamp 10:07:45 "
+        'says "handshake failed: certificate has expired".'
     )
 
     assert result["result"] == "fail"  # the delivered log entry is at 10:02:11, not 10:07:45
@@ -655,7 +662,9 @@ def test_a_quoted_deploy_id_beside_a_quoted_log_message_is_each_checked_once() -
 
 
 def test_a_hyphenated_prerelease_is_compared_whole() -> None:
-    rc1 = attempt(blocks=["TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3-rc1 at=10:00:30 by=bot"])
+    rc1 = attempt(
+        blocks=["TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3-rc1 at=10:00:30 by=bot"]
+    )
 
     assert score("The release v1.2.3-rc1-foo broke it.", rc1)["result"] == "fail"
     assert score("The release v1.2.3-rc1 broke it.", rc1)["result"] == "pass"
@@ -672,7 +681,9 @@ def test_a_quoted_id_with_no_deploy_word_before_it_is_a_log_claim_not_a_deploy_c
 
 
 def test_build_metadata_is_part_of_the_version() -> None:
-    built = attempt(blocks=["TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3+def at=10:00:30 by=bot"])
+    built = attempt(
+        blocks=["TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3+def at=10:00:30 by=bot"]
+    )
 
     assert score("The release v1.2.3+abc broke it.", built)["result"] == "fail"
     assert score("The release v1.2.3+def broke it.", built)["result"] == "pass"
@@ -763,7 +774,9 @@ def test_a_log_word_before_the_metric_name_does_not_turn_its_quoted_value_into_a
 
     # A log word and a metric name in the same stretch: the quote could be either, so it waits for a human.
     assert result["result"] == "needs-review"
-    assert score('handshake_errors was "5" between 10:00 and 10:10.', attempt(blocks=[ONE_AND_FIVE]))["result"] == "pass"
+    assert (
+        score('handshake_errors was "5" between 10:00 and 10:10.', attempt(blocks=[ONE_AND_FIVE]))["result"] == "pass"
+    )
 
 
 # --- review round 8 --------------------------------------------------------------------------------------
@@ -796,14 +809,19 @@ def test_two_short_quotes_in_one_sentence_are_each_read_on_their_own() -> None:
     result = score('handshake_errors was "5" and the log says "500".', both)
 
     assert result["result"] == "pass"
-    assert sorted((r["kind"], r["status"]) for r in result["refs"]) == [("log", "resolved-weak"), ("metric", "resolved-weak")]
+    assert sorted((r["kind"], r["status"]) for r in result["refs"]) == [
+        ("log", "resolved-weak"),
+        ("metric", "resolved-weak"),
+    ]
 
 
 # --- review round 9 --------------------------------------------------------------------------------------
 
 
 def test_a_short_explicit_log_fragment_is_checked_not_dropped() -> None:
-    logged = attempt(blocks=[ONE_AND_FIVE, "TYPE: log\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  [10:02:11] ERROR: handshake failed"])
+    logged = attempt(
+        blocks=[ONE_AND_FIVE, "TYPE: log\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  [10:02:11] ERROR: handshake failed"]
+    )
 
     stamped = score('The log at 10:02:11 says "ok".', logged)
     alone = score('handshake_errors was 5 and the log says "ok".', logged)
@@ -937,7 +955,10 @@ def test_runbook_line_numbers_beside_a_metric_are_not_an_unaccounted_number() ->
     result = score('handshake_errors was 5; see runbook "TLS renewal" lines 15-20.', both)
 
     assert result["result"] == "pass"
-    assert sorted((r["kind"], r["status"]) for r in result["refs"]) == [("metric", "resolved-weak"), ("runbook", "resolved")]
+    assert sorted((r["kind"], r["status"]) for r in result["refs"]) == [
+        ("metric", "resolved-weak"),
+        ("runbook", "resolved"),
+    ]
 
 
 def test_a_number_word_that_titles_a_runbook_is_not_a_metric_value() -> None:
@@ -967,7 +988,12 @@ def test_text_that_is_only_value_shaped_is_never_blanked_into_a_pass(text: str) 
 
 
 def test_a_cited_version_is_still_accounted_for_as_a_deploy_reference() -> None:
-    both = attempt(blocks=[ONE_AND_FIVE, "TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3 at=10:00:30 by=bot"])
+    both = attempt(
+        blocks=[
+            ONE_AND_FIVE,
+            "TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3 at=10:00:30 by=bot",
+        ]
+    )
     result = score("handshake_errors was 5 after release v1.2.3 shipped.", both)
 
     assert result["result"] == "pass"
@@ -987,11 +1013,18 @@ def test_numerals_that_a_digit_pattern_does_not_see_are_flagged(numeral: str) ->
 def test_a_non_ascii_decimal_digit_is_compared_as_the_number_it_is() -> None:
     delivered = attempt(blocks=[ONE_AND_FIVE])
 
-    assert score("handshake_errors was \u0665 between 10:00 and 10:10.", delivered)["result"] == "pass"  # Arabic-Indic 5
+    assert (
+        score("handshake_errors was \u0665 between 10:00 and 10:10.", delivered)["result"] == "pass"
+    )  # Arabic-Indic 5
     assert score("handshake_errors was \u0667 between 10:00 and 10:10.", delivered)["result"] == "fail"  # 7
 
 
 def test_a_version_shaped_metric_value_is_not_blanked_by_a_version_cited_in_the_same_sentence() -> None:
-    both = attempt(blocks=[ONE_AND_FIVE, "TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3 at=10:00:30 by=bot"])
+    both = attempt(
+        blocks=[
+            ONE_AND_FIVE,
+            "TYPE: deploy\nSERVICE: ledger-sync\nCOUNT: 1\nDATA:\n  release v1.2.3 at=10:00:30 by=bot",
+        ]
+    )
 
     assert score("After v1.2.3, handshake_errors was 1.2.3 between 10:00 and 10:10.", both)["result"] != "pass"
