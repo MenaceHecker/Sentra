@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from evaluation.selection import load_manifest
 from evaluator import score_records as sr
+from evaluator import score_review as review
 from evaluator.schemas import AnswerKey
 
 from tests.scoring_support import (
@@ -20,6 +21,7 @@ from tests.scoring_support import (
     good_attempt,
     investigation,
     key_for,
+    make_ruling,
     model_call,
     started,
     usage,
@@ -30,15 +32,20 @@ MANIFEST = load_manifest()
 PRICES = {"read_on": "2026-12-01", "models": {"model-x": {"input": 3.0, "output": 15.0}}}
 
 
-def ctx(prices: Any = None, **decisions: str) -> sr.Context:
+def ctx(prices: Any = None) -> sr.Context:
     key = AnswerKey.model_validate(key_for("checkout-500s"))
     return sr.Context(
         keys={"checkout-500s": key, "payments-timeout": AnswerKey.model_validate(key_for("payments-timeout"))},
         keyset=SimpleNamespace(keys_version="k1"),
-        decisions={(aid(1), item): {"ruling": ruling} for item, ruling in decisions.items()},
+        decisions={},
         prices=prices,
         foreign={},
     )
+
+
+def final_text(end: dict[str, Any]) -> str:
+    hypothesis = end["investigation"]["hypotheses"][-1]
+    return f"{hypothesis['summary']}\n{hypothesis['reasoning']}".strip()
 
 
 def attempt_from(start: dict[str, Any], end: dict[str, Any] | None, sweep: str = "sw") -> sr.Attempt:
@@ -47,8 +54,20 @@ def attempt_from(start: dict[str, Any], end: dict[str, Any] | None, sweep: str =
     )
 
 
-def scored(start: dict[str, Any], end: dict[str, Any] | None, **kw: Any) -> dict[str, Any]:
-    return sr.score_attempt(attempt_from(start, end), ctx(**kw))
+def scored(
+    start: dict[str, Any], end: dict[str, Any] | None, *, ruling: dict[str, Any] | None = None, **kw: Any
+) -> dict[str, Any]:
+    """Scores one attempt. `ruling` is passed to make_ruling and filed as the human ruling for this attempt."""
+    context = ctx(**kw)
+    if ruling is not None and end is not None:
+        context.rulings[start["attempt_id"]] = make_ruling(
+            start["attempt_id"], final_text(end), start["scenario_id"], **ruling
+        )
+    return sr.score_attempt(attempt_from(start, end), context)
+
+
+RIGHT = {"true_cause": "asserted"}
+LEAK = {"true_cause": "asserted", "forbidden": {"forbidden:0": "asserted"}}
 
 
 # --- loading and validation ------------------------------------------------------------------------------
@@ -167,7 +186,10 @@ def test_a_failed_attempt_and_its_rerun_are_two_separate_scored_attempts(tmp_pat
     second = write_sweep(tmp_path / "b", "s2", [rerun])
 
     loaded = sr.load_sweeps([first, second], MANIFEST)
-    rows = [sr.score_attempt(a, ctx()) for a in loaded.attempts]
+    context = ctx()
+    second_text = final_text(rerun[1])
+    context.rulings[aid(2)] = make_ruling(aid(2), second_text)
+    rows = [sr.score_attempt(a, context) for a in loaded.attempts]
     summary = sr.aggregate(rows)
 
     assert [r["status"] for r in rows] == ["investigation_failed", "completed"]
@@ -220,8 +242,8 @@ def test_a_rerun_of_a_completed_attempt_is_flagged(tmp_path: Path) -> None:
 
 
 def test_two_repeats_that_disagree_are_reported_as_disagreeing() -> None:
-    right = scored(*good_attempt(1))
-    wrong = scored(*good_attempt(2, summary="A memory leak is the cause."))
+    right = scored(*good_attempt(1), ruling=RIGHT)
+    wrong = scored(*good_attempt(2, summary="A memory leak is the cause."), ruling=LEAK)
 
     assert right["accuracy"]["grade"] == "correct" and wrong["accuracy"]["grade"] == "incorrect"
     table = sr.aggregate([right, wrong])
@@ -273,18 +295,19 @@ def test_a_harness_flag_that_disagrees_with_the_raw_output_is_noted() -> None:
 
 
 def test_a_high_confidence_wrong_answer_is_flagged_for_written_review() -> None:
-    row = scored(*good_attempt(1, summary="A memory leak is the cause."))
+    row = scored(*good_attempt(1, summary="A memory leak is the cause."), ruling=LEAK)
 
     assert "high_confidence_error" in row["flags"] and "forbidden_cause_assertion" in row["flags"]
     assert sr.aggregate([row])["overconfident_wrong"] == 1
 
 
 def test_accuracy_by_stated_confidence_leaves_missing_runs_out_and_keeps_unverified_runs_apart() -> None:
-    verified = scored(*good_attempt(1, verified=True))
-    unverified = scored(*good_attempt(3))
+    verified = scored(*good_attempt(1, verified=True), ruling=RIGHT)
+    unverified = scored(*good_attempt(3), ruling=RIGHT)
     unstated = scored(
         started(aid(2), "checkout-500s"),
         finished(aid(2), "checkout-500s", inv=investigation("The certificate expired.", confidence_line=None)),
+        ruling=RIGHT,
     )
 
     table = sr.aggregate([verified, unverified, unstated])
@@ -457,7 +480,10 @@ def test_a_stored_text_that_differs_from_the_raw_output_is_flagged() -> None:
 
 
 def test_flags_cover_failures_and_citation_problems() -> None:
-    row = scored(*good_attempt(1, summary="ledger-sync fails because the TLS certificate expired; see deploy ffff000."))
+    row = scored(
+        *good_attempt(1, summary="ledger-sync fails because the TLS certificate expired; see deploy ffff000."),
+        ruling=RIGHT,
+    )
 
     assert "citation_failure" in row["flags"] and row["strictly_correct"] is True
     assert (
@@ -509,19 +535,12 @@ def test_a_held_back_scenario_in_a_plan_a_finish_or_a_result_is_refused(tmp_path
         sr.load_sweeps([results], MANIFEST)
 
 
-def test_decisions_in_the_forms_the_scorer_expects_are_accepted_from_a_file(tmp_path: Path) -> None:
-    path = tmp_path / "d.jsonl"
-    rows = [
-        ("cause", "semantic", "forbidden:0"),
-        ("cause", "semantic", "true_cause"),
-        ("cause", "forbidden:1", "asserted"),
-        ("citation", "log-0123456789", "resolved"),
-    ]
-    path.write_text(
-        "".join(
+def test_citation_decisions_are_accepted_from_a_file_and_cause_decisions_are_refused(tmp_path: Path) -> None:
+    def line(kind: str, item: str, ruling: str) -> str:
+        return (
             json.dumps(
                 {
-                    "decision_id": f"id{i}",
+                    "decision_id": f"id-{item}",
                     "attempt_id": aid(1),
                     "item": item,
                     "ruling": ruling,
@@ -530,11 +549,17 @@ def test_decisions_in_the_forms_the_scorer_expects_are_accepted_from_a_file(tmp_
                 }
             )
             + "\n"
-            for i, (kind, item, ruling) in enumerate(rows)
         )
-    )
 
-    assert len(sr.load_decisions(path)[1]) == 4
+    ok = tmp_path / "ok.jsonl"
+    ok.write_text(line("citation", "log-0123456789", "resolved"))
+    assert len(sr.load_decisions(ok)[1]) == 1
+    # Cause grading is a whole-hypothesis ruling now. A per-item cause decision is refused, never silently ignored.
+    for item, ruling in (("semantic", "forbidden:0"), ("forbidden:1", "asserted"), ("true_cause", "not_asserted")):
+        bad = tmp_path / f"bad-{item.replace(':', '-')}.jsonl"
+        bad.write_text(line("cause", item, ruling))
+        with pytest.raises(sr.ScoreError, match="not allowed"):
+            sr.load_decisions(bad)
 
 
 @pytest.mark.parametrize(
@@ -562,25 +587,20 @@ def test_a_ruling_that_does_not_fit_its_item_is_refused(tmp_path: Path, kind: st
         sr.load_decisions(path)
 
 
-def test_a_forbidden_paraphrase_ruling_from_a_file_is_applied_end_to_end(tmp_path: Path) -> None:
-    path = tmp_path / "d.jsonl"
-    path.write_text(
-        json.dumps(
-            {
-                "decision_id": "i",
-                "attempt_id": aid(1),
-                "item": "semantic",
-                "ruling": "forbidden:0",
-                "reason": "it is a leak",
-                "kind": "cause",
-            }
-        )
-        + "\n"
-    )
-    current, _ = sr.load_decisions(path)
+def test_a_paraphrase_the_reviewer_attributes_to_a_forbidden_cause_is_applied_end_to_end(tmp_path: Path) -> None:
     text = "The certificate expired, and the process died because of heap pressure."
+    ruling = make_ruling(
+        aid(1),
+        text,
+        other={"made": True, "description": "heap pressure, a leak in all but name", "amounts_to": "forbidden:0"},
+    )
+    path = tmp_path / "rulings.jsonl"
+    path.write_text(json.dumps(ruling) + "\n")
+    rulings, _ = review.load_rulings(path)
     key = AnswerKey.model_validate(key_for("checkout-500s"))
-    context = sr.Context(keys={}, keyset=SimpleNamespace(keys_version="k1"), decisions=current, prices=None, foreign={})
+    context = sr.Context(
+        keys={}, keyset=SimpleNamespace(keys_version="k1"), decisions={}, prices=None, foreign={}, rulings=rulings
+    )
 
     result = sr.grade_causes(aid(1), text, key, context, usable=True)
 
@@ -588,10 +608,10 @@ def test_a_forbidden_paraphrase_ruling_from_a_file_is_applied_end_to_end(tmp_pat
 
 
 def test_unverified_provenance_is_provisional_and_a_mismatch_is_invalid_for_comparison() -> None:
-    unverified = scored(*good_attempt(1))
-    verified = scored(*good_attempt(2, verified=True))
+    unverified = scored(*good_attempt(1), ruling=RIGHT)
+    verified = scored(*good_attempt(2, verified=True), ruling=RIGHT)
     start, end = good_attempt(3, fixture_version="d9")
-    mismatch = scored(start, end)
+    mismatch = scored(start, end, ruling=RIGHT)
 
     assert [r["comparison_status"] for r in (unverified, verified, mismatch)] == [
         "verified" if False else "unverified_provenance",
@@ -646,7 +666,7 @@ def test_a_record_naming_another_scenarios_fixture_is_not_verified_even_when_the
     start, end = good_attempt(1, verified=True)
     end["setup"]["fixture_id"] = "payments-timeout"
 
-    row = scored(start, end)
+    row = scored(start, end, ruling=RIGHT)
 
     assert row["provenance"]["fixture_id_check"] == "mismatch"
     assert row["comparison_status"] == "provenance_mismatch" and "provenance_gap" in row["flags"]

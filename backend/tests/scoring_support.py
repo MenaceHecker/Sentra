@@ -5,7 +5,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from evaluator import score_review as review
+from evaluator import score_text as text_rules
 from evaluator.loader import KEYS_FILE, load_manifest
+from evaluator.schemas import AnswerKey
 
 MANIFEST = load_manifest()
 CANARY = "zq9canary-private-key-text"
@@ -51,6 +54,44 @@ def key_for(scenario_id: str) -> dict[str, Any]:
         "unrelated_deploy_phrases": [],
         "rubric_requirements": [f"requirement {scenario_id}"],
     }
+
+
+def make_ruling(
+    attempt_id: str,
+    text: str,
+    scenario_id: str = "checkout-500s",
+    *,
+    true_cause: str = "asserted",
+    forbidden: dict[str, str] | None = None,
+    area: str = "yes",
+    other: dict[str, Any] | None = None,
+    seq: int = 1,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """A complete whole-hypothesis ruling bound to exactly this attempt, text and key. `forbidden` names the
+    causes ruled asserted or undecided; every other forbidden cause is `not_asserted`. Keyword overrides replace
+    any field, so a test can make the ruling incomplete or stale."""
+    key = AnswerKey.model_validate(key_for(scenario_id))
+    items = [item for item, _ in review.forbidden_items(key)]
+    ruling: dict[str, Any] = {
+        "ruling_id": f"{seq:032x}",
+        "seq": seq,
+        "attempt_id": attempt_id,
+        "scenario_id": scenario_id,
+        "true_cause": true_cause,
+        "forbidden": {item: (forbidden or {}).get(item, "not_asserted") for item in items},
+        "area": area,
+        "other_causal_claim": other or {"made": False, "description": "", "amounts_to": "none"},
+        "reason": "read the whole text",
+        "reviewer": "reviewer-1",
+        "reviewed_at": "2026-12-22T10:00:00+00:00",
+        "protocol_version": review.REVIEW_PROTOCOL_VERSION,
+        "binding": review.expected_binding(
+            attempt_id, text, key, keys_version="k1", anonymization_version=text_rules.ANONYMIZATION_VERSION
+        ),
+    }
+    ruling.update(overrides)
+    return ruling
 
 
 def keyset(*, frozen: bool = True) -> dict[str, Any]:

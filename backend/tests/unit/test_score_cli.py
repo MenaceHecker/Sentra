@@ -16,6 +16,7 @@ import pytest
 from evaluator import loader
 from evaluator import score as score_cli
 from evaluator import score_records as sr
+from evaluator import score_review as review
 
 from tests.scoring_support import (
     ALL_BLOCKS,
@@ -289,11 +290,14 @@ def test_a_cause_review_copy_is_anonymised_and_carries_the_key_while_the_origina
 
     files = outputs(world)
     item = files["cause-review.json"]["items"][0]
-    assert item["review_items"] == ["forbidden:0"] and item["anonymization_replacements"] >= 3
+    assert item["anonymization_replacements"] >= 3
     for word in ("Critic", "Mode B", "investigators"):
-        assert word not in json.dumps(item["final_text_anonymized"]) and word not in json.dumps(item["flagged"])
+        assert word not in json.dumps(item["final_text_anonymized"])
+        assert word not in json.dumps(item["attention_sentences"])
     assert CANARY in json.dumps(item["key"])  # the reviewer sees the key
     assert "sweep_id" not in item and "rerun_of" not in item and "status" not in item
+    # The scorer's verdicts are not shown, so the reviewer is not anchored by them.
+    assert "provisional" not in item and "readings" not in item
     text = next(p for p in world["out"].iterdir() if p.name.endswith(".scores.json")).read_text()
     assert "Critic" in text  # the original is retained unchanged
 
@@ -319,11 +323,15 @@ def test_citation_packets_hold_the_full_candidate_set_and_no_key_material(world:
     assert "scenario_id" not in text
 
 
-def test_a_run_that_needs_no_review_produces_empty_review_files(world: dict[str, Path]) -> None:
+def test_every_hypothesis_gets_a_packet_even_when_the_rules_see_nothing_to_flag(world: dict[str, Path]) -> None:
     assert run(world, [sweep(world, "s1", [good_attempt(1)])]) == 0
 
     files = outputs(world)
-    assert files["cause-review.json"]["items"] == [] and files["citation-review.json"]["packets"] == []
+    items = files["cause-review.json"]["items"]
+    assert [i["attempt_id"] for i in items] == [aid(1)] and items[0]["attention_sentences"] == []
+    assert files["citation-review.json"]["packets"] == []
+    assert items[0]["final_text_anonymized"]  # the complete text, not an excerpt
+    assert set(items[0]["binding"]) == set(review.BINDING_FIELDS)
 
 
 # --- decisions are appended, versioned and applied ------------------------------------------------------------------
@@ -334,7 +342,7 @@ def decide(
     attempt_id: str,
     item: str,
     ruling: str,
-    reason: str = "the sentence is a hedge, not a claim",
+    reason: str = "the reference matches the delivered block",
     *extra: str,
 ) -> int:
     return score_cli.main(
@@ -343,7 +351,7 @@ def decide(
             "--decisions",
             str(path),
             "--kind",
-            "cause",
+            "citation",
             "--attempt",
             attempt_id,
             "--item",
@@ -357,56 +365,225 @@ def decide(
     )
 
 
-def test_a_recorded_decision_changes_the_grade_when_the_run_is_scored_again(world: dict[str, Path]) -> None:
-    records = sweep(world, "s1", [hedged_attempt()])
+REF = "log-0123456789"
+
+
+def test_cause_decisions_are_no_longer_accepted_by_the_command(world: dict[str, Path]) -> None:
     decisions = world["root"] / "decisions.jsonl"
-    assert run(world, [records]) == 0
-    assert outputs(world)["scores.json"]["attempts"][0]["accuracy"]["grade"] == "needs-review"
-    for p in list(world["out"].iterdir()):
-        p.unlink()
 
-    assert decide(decisions, aid(1), "forbidden:0", "not_asserted") == 0
-    assert run(world, [records], "--decisions", str(decisions)) == 0
+    with pytest.raises(SystemExit) as stopped:
+        score_cli.main(
+            ["decide", "--decisions", str(decisions), "--kind", "cause", "--attempt", aid(1)]
+            + ["--item", "forbidden:0", "--ruling", "asserted", "--reason", "r"]
+        )
 
-    scores = outputs(world)["scores.json"]
-    assert scores["attempts"][0]["accuracy"]["grade"] == "correct"
-    assert scores["decisions_history"][0]["reason"] == "the sentence is a hedge, not a claim"
+    assert stopped.value.code == 2 and not decisions.exists()
 
 
-def test_decisions_are_appended_and_a_later_one_supersedes_without_rewriting(
+def test_citation_decisions_are_appended_and_a_later_one_supersedes_without_rewriting(
     world: dict[str, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
     decisions = world["root"] / "decisions.jsonl"
-    assert decide(decisions, aid(1), "forbidden:0", "not_asserted") == 0
+    assert decide(decisions, aid(1), REF, "resolved") == 0
     first_bytes = decisions.read_bytes()
     first_id = json.loads(first_bytes.splitlines()[0])["decision_id"]
 
     assert (
-        decide(decisions, aid(1), "forbidden:0", "asserted", "on a second look it is a claim", "--supersedes", first_id)
-        == 0
+        decide(decisions, aid(1), REF, "unresolved", "on a second look it is not there", "--supersedes", first_id) == 0
     )
 
     assert decisions.read_bytes().startswith(first_bytes)
     current, history = sr.load_decisions(decisions)
-    assert len(history) == 2 and current[(aid(1), "forbidden:0")]["ruling"] == "asserted"
+    assert len(history) == 2 and current[(aid(1), REF)]["ruling"] == "unresolved"
     assert history[1]["supersedes"] == first_id
     assert stat.S_IMODE(decisions.stat().st_mode) == 0o600
     assert "on a second look" not in capsys.readouterr().out  # reasons are never echoed
 
 
-def test_a_bad_ruling_attempt_id_reason_or_supersede_target_is_refused(world: dict[str, Path]) -> None:
+def test_a_bad_decision_attempt_id_reason_or_supersede_target_is_refused(world: dict[str, Path]) -> None:
     decisions = world["root"] / "decisions.jsonl"
 
-    assert decide(decisions, aid(1), "forbidden:0", "maybe") == 2
-    assert decide(decisions, "not-an-id", "forbidden:0", "asserted") == 2
-    assert decide(decisions, aid(1), "forbidden:0", "asserted", "  ") == 2
-    assert decide(decisions, aid(1), "forbidden:0", "asserted", "why", "--supersedes", "nope") == 2
+    assert decide(decisions, aid(1), REF, "maybe") == 2
+    assert decide(decisions, "not-an-id", REF, "resolved") == 2
+    assert decide(decisions, aid(1), REF, "resolved", "  ") == 2
+    assert decide(decisions, aid(1), REF, "resolved", "why", "--supersedes", "nope") == 2
     assert not decisions.exists()
 
 
 def test_a_decisions_file_inside_the_repository_is_refused() -> None:
-    assert decide(BACKEND / "decisions.jsonl", aid(1), "forbidden:0", "asserted") == 2
+    assert decide(BACKEND / "decisions.jsonl", aid(1), REF, "resolved") == 2
     assert not (BACKEND / "decisions.jsonl").exists()
+
+
+# --- whole-hypothesis rulings (decision D-1) ----------------------------------------------------------------------
+
+
+def packet_file(world: dict[str, Path]) -> Path:
+    return next(p for p in world["out"].iterdir() if p.name.endswith(".cause-review.json"))
+
+
+def clear(world: dict[str, Path]) -> None:
+    for p in list(world["out"].iterdir()):
+        p.unlink()
+
+
+def rule(
+    world: dict[str, Path],
+    rulings: Path,
+    attempt_id: str,
+    *,
+    true_cause: str = "asserted",
+    forbidden: dict[str, str] | None = None,
+    area: str = "yes",
+    other: tuple[str, ...] = ("no",),
+    reason: str = "read the whole text",
+) -> int:
+    packet = json.loads(packet_file(world).read_text())
+    items = next(i for i in packet["items"] if i["attempt_id"] == attempt_id)["forbidden_items"]
+    values = {entry["item"]: (forbidden or {}).get(entry["item"], "not_asserted") for entry in items}
+    return score_cli.main(
+        [
+            "rule",
+            "--rulings",
+            str(rulings),
+            "--packets",
+            str(packet_file(world)),
+            "--attempt",
+            attempt_id,
+            "--reviewer",
+            "reviewer-1",
+            "--true-cause",
+            true_cause,
+            "--forbidden",
+            *[f"{k}={v}" for k, v in values.items()],
+            "--area",
+            area,
+            "--other-claim",
+            other[0],
+            *(["--other-claim-what", other[1], "--amounts-to", other[2]] if other[0] == "yes" else []),
+            "--reason",
+            reason,
+        ]
+    )
+
+
+def ruled_scores(world: dict[str, Path], records: Path, rulings: Path) -> dict[str, Any]:
+    clear(world)
+    assert run(world, [records], "--rulings", str(rulings)) == 0
+    return outputs(world)["scores.json"]
+
+
+def test_a_ruling_made_from_a_packet_sets_the_grade_when_the_run_is_scored_again(world: dict[str, Path]) -> None:
+    records = sweep(world, "s1", [hedged_attempt()])
+    rulings = world["root"] / "rulings.jsonl"
+    assert run(world, [records]) == 0
+    assert outputs(world)["scores.json"]["attempts"][0]["accuracy"]["grade"] == "needs-review"
+
+    assert rule(world, rulings, aid(1)) == 0
+
+    scores = ruled_scores(world, records, rulings)
+    assert scores["attempts"][0]["accuracy"]["grade"] == "correct"
+    assert scores["attempts"][0]["accuracy"]["review"]["status"] == "ruled"
+    assert scores["review"]["rulings_history"][0]["reason"] == "read the whole text"
+    assert stat.S_IMODE(rulings.stat().st_mode) == 0o600
+
+
+def test_a_ruling_against_the_automatic_reading_wins(world: dict[str, Path]) -> None:
+    records = sweep(world, "s1", [hedged_attempt()])
+    rulings = world["root"] / "rulings.jsonl"
+    assert run(world, [records]) == 0
+    assert rule(world, rulings, aid(1), forbidden={"forbidden:0": "asserted"}) == 0
+
+    row = ruled_scores(world, records, rulings)["attempts"][0]["accuracy"]
+
+    assert row["grade"] == "incorrect" and row["forbidden_asserted"] == ["memory leak"]
+    assert row["provisional"]["grade"] == "incorrect" and row["provisional"]["label"] == "provisional"
+
+
+def test_an_incomplete_or_invalid_ruling_is_refused_by_the_command_and_nothing_is_written(
+    world: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    records = sweep(world, "s1", [good_attempt(1)])
+    rulings = world["root"] / "rulings.jsonl"
+    assert run(world, [records]) == 0
+    packet = str(packet_file(world))
+    base = ["rule", "--rulings", str(rulings), "--packets", packet, "--attempt", aid(1), "--reviewer", "r1"]
+    base += ["--true-cause", "asserted", "--area", "yes", "--other-claim", "no", "--reason", "why"]
+
+    # a forbidden cause left out, one that is not in the key, and the same one ruled twice
+    assert score_cli.main([*base, "--forbidden", "forbidden:0=not_asserted"]) == 2
+    assert score_cli.main([*base, "--forbidden", "forbidden:0=not_asserted", "forbidden:9=not_asserted"]) == 2
+    assert score_cli.main([*base, "--forbidden", "forbidden:0=asserted", "forbidden:0=asserted"]) == 2
+    # a value that is not a ruling value, and a blank reviewer
+    assert score_cli.main([*base, "--forbidden", "forbidden:0=maybe", "forbidden:1=not_asserted"]) == 2
+    assert score_cli.main([*base[:-8], "--reviewer", " ", *base[-8:], "--forbidden", "forbidden:0=not_asserted"]) == 2
+    assert not rulings.exists()
+    assert "read the whole text" not in capsys.readouterr().out
+
+
+def test_a_ruling_for_an_attempt_without_a_packet_or_inside_the_repository_is_refused(world: dict[str, Path]) -> None:
+    records = sweep(world, "s1", [good_attempt(1)])
+    assert run(world, [records]) == 0
+
+    assert rule(world, world["root"] / "r.jsonl", aid(1)) == 0
+    assert rule_unknown(world) == 2
+    assert rule(world, BACKEND / "rulings.jsonl", aid(1)) == 2
+    assert not (BACKEND / "rulings.jsonl").exists()
+
+
+def rule_unknown(world: dict[str, Path]) -> int:
+    return score_cli.main(
+        ["rule", "--rulings", str(world["root"] / "r.jsonl"), "--packets", str(packet_file(world))]
+        + ["--attempt", aid(9), "--reviewer", "r1", "--true-cause", "asserted", "--area", "yes"]
+        + ["--other-claim", "no", "--reason", "why", "--forbidden", "forbidden:0=not_asserted"]
+    )
+
+
+def test_a_ruling_that_no_longer_matches_the_records_is_rejected_and_the_run_stays_unreviewed(
+    world: dict[str, Path],
+) -> None:
+    rulings = world["root"] / "rulings.jsonl"
+    original = sweep(world, "s1", [good_attempt(1)])
+    assert run(world, [original]) == 0
+    assert rule(world, rulings, aid(1)) == 0
+    # the same attempt id, but the final text was changed after the packet was made
+    changed = sweep(world, "s2", [good_attempt(1, summary="The certificate expired. Also the pool leaked memory.")])
+
+    scores = ruled_scores(world, changed, rulings)
+
+    accuracy = scores["attempts"][0]["accuracy"]
+    assert accuracy["review"]["status"] == "rejected_stale" and accuracy["review"]["stale_fields"] == [
+        "final_text_sha256"
+    ]
+    assert accuracy["grade"] == "needs-review" and accuracy["grade_of_record"] is None
+    assert scores["summary"]["overall"]["strictly_correct"] is None
+    assert "ruling_rejected" in scores["attempts"][0]["flags"]
+
+
+def test_a_later_incomplete_ruling_does_not_fall_back_to_an_earlier_complete_one(world: dict[str, Path]) -> None:
+    rulings = world["root"] / "rulings.jsonl"
+    records = sweep(world, "s1", [good_attempt(1)])
+    assert run(world, [records]) == 0
+    assert rule(world, rulings, aid(1)) == 0
+    broken = json.loads(rulings.read_text().splitlines()[0])
+    broken.update(ruling_id="f" * 32, seq=2, reason="")
+    with rulings.open("a") as handle:
+        handle.write(json.dumps(broken) + "\n")
+
+    accuracy = ruled_scores(world, records, rulings)["attempts"][0]["accuracy"]
+
+    assert accuracy["review"]["status"] == "rejected_incomplete" and "reason_missing" in accuracy["review"]["problems"]
+    assert accuracy["grade"] == "needs-review"
+
+
+def test_a_rulings_file_inside_the_repository_or_not_json_is_refused_when_scoring(world: dict[str, Path]) -> None:
+    records = sweep(world, "s1", [good_attempt(1)])
+    bad = world["root"] / "rulings.jsonl"
+    bad.write_text("not json\n")
+
+    assert run(world, [records], "--rulings", str(bad)) == 1
+    assert run(world, [records], "--rulings", str(BACKEND / "pyproject.toml")) == 1
+    assert not [p for p in world["out"].iterdir()]
 
 
 def test_a_malformed_decisions_file_is_refused_when_scoring(world: dict[str, Path]) -> None:
@@ -449,7 +626,7 @@ FORBIDDEN_IMPORTS = {
     "openai",
     "psycopg2",
 }
-SCORER_FILES = ["score.py", "score_records.py", "score_text.py", "score_citations.py"]
+SCORER_FILES = ["score.py", "score_records.py", "score_text.py", "score_citations.py", "score_review.py"]
 
 
 def forbidden_imports(path: Path) -> list[str]:
@@ -518,7 +695,14 @@ def test_a_failed_attempt_is_scored_through_the_command_and_kept(world: dict[str
 
     scores = outputs(world)["scores.json"]
     assert [a["status"] for a in scores["attempts"]] == ["investigation_failed", "completed"]
-    assert scores["summary"]["overall"]["n"] == 2 and scores["summary"]["overall"]["strictly_correct"] == 1
+    overall = scores["summary"]["overall"]
+    # The failed run is incorrect with no ruling and stays counted. The completed run waits for its ruling.
+    assert overall["n"] == 2 and overall["grades"] == {"incorrect": 1, "needs-review": 1}
+    assert overall["strictly_correct"] is None and overall["review"]["pending_for_accuracy"] == 1
+    rulings = world["root"] / "rulings.jsonl"
+    assert rule(world, rulings, aid(2)) == 0
+    final = ruled_scores(world, records, rulings)["summary"]["overall"]
+    assert final["n"] == 2 and final["strictly_correct"] == 1 and final["grades"] == {"correct": 1, "incorrect": 1}
 
 
 # --- review round 1 --------------------------------------------------------------------------------------
@@ -574,14 +758,14 @@ def test_a_short_write_is_finished_and_a_write_that_makes_no_progress_is_an_erro
     monkeypatch.setattr(score_cli.os, "write", one_byte)
     score_cli._write_exclusive(world["out"], "short.json", {"a": "b" * 50})
     decisions = world["root"] / "decisions.jsonl"
-    assert decide(decisions, aid(1), "forbidden:0", "asserted") == 0
+    assert decide(decisions, aid(1), REF, "resolved") == 0
     assert json.loads((world["out"] / "short.json").read_text()) == {"a": "b" * 50}
-    assert json.loads(decisions.read_text())["ruling"] == "asserted"  # the whole line, not a prefix
+    assert json.loads(decisions.read_text())["ruling"] == "resolved"  # the whole line, not a prefix
 
     monkeypatch.setattr(score_cli.os, "write", lambda fd, data: 0)
     with pytest.raises(sr.ScoreError):
         score_cli._write_exclusive(world["out"], "stuck.json", {"a": 1})
-    assert decide(world["root"] / "other.jsonl", aid(1), "forbidden:0", "asserted") == 1
+    assert decide(world["root"] / "other.jsonl", aid(1), REF, "resolved") == 1
 
 
 def test_the_scores_file_carries_the_full_price_table_so_costs_can_be_reproduced(world: dict[str, Path]) -> None:
@@ -613,21 +797,53 @@ def test_a_held_back_scenario_in_a_plan_is_refused_before_any_key_is_read(
     assert run(world, [records]) == 1 and keys_read == []
 
 
-def test_a_decision_with_a_semantic_forbidden_ruling_is_accepted_by_the_command(world: dict[str, Path]) -> None:
-    decisions = world["root"] / "decisions.jsonl"
-
-    assert decide(decisions, aid(1), "semantic", "forbidden:0") == 0
-    assert decide(decisions, aid(1), "forbidden:0", "forbidden:0") == 2
-    assert len(decisions.read_text().splitlines()) == 1
-
-
 def test_a_run_with_unverified_versions_is_reported_as_provisional(world: dict[str, Path]) -> None:
-    assert run(world, [sweep(world, "s1", [good_attempt(1)])]) == 0
-    unverified = outputs(world)["scores.json"]["summary"]["overall"]
-    for p in list(world["out"].iterdir()):
-        p.unlink()
-    assert run(world, [sweep(world, "s2", [good_attempt(2, verified=True)])]) == 0
-    verified = outputs(world)["scores.json"]["summary"]["overall"]
+    rulings = world["root"] / "rulings.jsonl"
+    first = sweep(world, "s1", [good_attempt(1)])
+    assert run(world, [first]) == 0
+    assert rule(world, rulings, aid(1)) == 0
+    unverified = ruled_scores(world, first, rulings)["summary"]["overall"]
+    second = sweep(world, "s2", [good_attempt(2, verified=True)])
+    clear(world)
+    assert run(world, [second]) == 0
+    assert rule(world, rulings, aid(2)) == 0
+    verified = ruled_scores(world, second, rulings)["summary"]["overall"]
 
     assert (unverified["strictly_correct"], unverified["strictly_correct_provisional"]) == (0, 1)
     assert (verified["strictly_correct"], verified["strictly_correct_provisional"]) == (1, 0)
+
+
+def test_a_reported_other_claim_needs_an_explicit_mapping(
+    world: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    records = sweep(world, "s1", [hedged_attempt()])
+    rulings = world["root"] / "rulings.jsonl"
+    assert run(world, [records]) == 0
+    attempt_id = outputs(world)["scores.json"]["attempts"][0]["attempt_id"]
+    packets = packet_file(world)
+    base = [
+        "rule", "--rulings", str(rulings), "--packets", str(packets), "--attempt", attempt_id,
+        "--reviewer", "reviewer-1", "--true-cause", "asserted", "--area", "yes", "--reason", "read it all",
+    ]  # fmt: skip
+    items = next(i for i in json.loads(packets.read_text())["items"] if i["attempt_id"] == attempt_id)[
+        "forbidden_items"
+    ]
+    forbidden = ["--forbidden", *[f"{e['item']}=not_asserted" for e in items]]
+
+    assert score_cli.main([*base, *forbidden, "--other-claim", "yes", "--other-claim-what", "a heap leak"]) == 2
+    assert "explicit --amounts-to" in capsys.readouterr().out
+    assert score_cli.main([*base, *forbidden, "--other-claim", "no", "--amounts-to", "true_cause"]) == 2
+    assert not rulings.exists()
+
+
+def test_an_existing_loose_rulings_file_is_tightened_before_review_text_goes_in(world: dict[str, Path]) -> None:
+    records = sweep(world, "s1", [hedged_attempt()])
+    rulings = world["root"] / "rulings.jsonl"
+    rulings.write_text("")
+    rulings.chmod(0o644)
+    assert run(world, [records]) == 0
+    attempt_id = outputs(world)["scores.json"]["attempts"][0]["attempt_id"]
+
+    assert rule(world, rulings, attempt_id) == 0
+
+    assert stat.S_IMODE(rulings.stat().st_mode) == 0o600
