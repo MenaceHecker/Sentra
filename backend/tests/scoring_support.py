@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from evaluator import score_audit as audit
 from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.loader import KEYS_FILE, load_manifest
@@ -300,3 +301,152 @@ def good_attempt(
     if verified:
         end["rubric_version"] = "r1"
     return started(aid(n), scenario_id), end
+
+
+# --- citation audit ledger (docs/TASKS.md item 12) ---------------------------------------------------------------
+
+AUDIT_FINAL_TEXT = (
+    "ledger-sync failed at 10:02:11 with a handshake error, metric handshake_errors rose, "
+    "and deploy a1b2c3d4 rotated the bundle."
+)
+# The anonymized copy a reviewer reads. It differs from the original so the two hashes are not the same thing.
+AUDIT_REVIEW_TEXT = AUDIT_FINAL_TEXT.replace("ledger-sync", "the service")
+AUDIT_DELIVERED = [
+    {"block_id": "b1", "kind": "log", "text": LOG_BLOCK},
+    {"block_id": "b2", "kind": "metric", "text": METRIC_BLOCK},
+    {"block_id": "b3", "kind": "deploy", "text": DEPLOY_BLOCK},
+    {"block_id": "b4", "kind": "runbook", "text": RUNBOOK_BLOCK},
+]
+_DEFAULT: Any = object()
+
+
+def span_of(fragment: str, text: str = AUDIT_REVIEW_TEXT) -> tuple[int, int]:
+    """Half open code point span of the first occurrence of a fragment in the review text."""
+    start = text.index(fragment)
+    return start, start + len(fragment)
+
+
+def audit_inputs(
+    attempt_id: str = "0" * 31 + "1",
+    *,
+    scenario_id: str = "checkout-500s",
+    final_text: str = AUDIT_FINAL_TEXT,
+    review_text: str = AUDIT_REVIEW_TEXT,
+    delivered: Any = _DEFAULT,
+    keys_version: Any = "k1",
+    anonymization_version: str = text_rules.ANONYMIZATION_VERSION,
+    key: dict[str, Any] | None = None,
+) -> audit.AuditInputs:
+    return audit.AuditInputs(
+        attempt_id=attempt_id,
+        scenario_id=scenario_id,
+        final_text=final_text,
+        review_text=review_text,
+        key=AnswerKey.model_validate(key or key_for(scenario_id)),
+        keys_version=keys_version,
+        anonymization_version=anonymization_version,
+        delivered=AUDIT_DELIVERED if delivered is _DEFAULT else delivered,
+    )
+
+
+def occurrence(
+    fragment: str | tuple[int, int],
+    kind: str,
+    fields: dict[str, Any],
+    block_ids: list[str],
+    resolution: str = "resolved",
+    **extra: Any,
+) -> dict[str, Any]:
+    start, end = span_of(fragment) if isinstance(fragment, str) else fragment
+    return {
+        **extra,
+        "start": start,
+        "end": end,
+        "kind": kind,
+        "fields": fields,
+        "block_ids": block_ids,
+        "resolution": resolution,
+    }
+
+
+def original_occurrences() -> list[dict[str, Any]]:
+    """The automatic inventory the synthetic extraction found: a log entry, a metric and a deploy."""
+    return [
+        occurrence("10:02:11", "log", {"timestamp": "10:02:11", "message": None}, ["b1"], "resolved_weak", occ_id="e0"),
+        occurrence("handshake_errors", "metric", {"metric": "handshake_errors"}, ["b2"], "resolved_weak", occ_id="e1"),
+        occurrence("a1b2c3d4", "deploy", {"sha": "a1b2c3d4"}, ["b3"], occ_id="e2"),
+    ]
+
+
+def _record_id(seq: int) -> str:
+    return f"{0xA0000 + seq:032x}"
+
+
+def make_extraction(
+    inputs: audit.AuditInputs, occurrences: list[dict[str, Any]] | None = None, *, seq: int = 1, **overrides: Any
+) -> dict[str, Any]:
+    record = {
+        "record_type": "extraction",
+        "record_id": _record_id(seq),
+        "seq": seq,
+        "attempt_id": inputs.attempt_id,
+        "protocol_version": audit.AUDIT_PROTOCOL_VERSION,
+        "binding": audit.expected_input_binding(inputs),
+        "created_at": "2026-12-23T09:00:00+00:00",
+        "extractor_version": "scorer-2",
+        "occurrences": original_occurrences() if occurrences is None else occurrences,
+    }
+    record.update(overrides)
+    return record
+
+
+def make_correction(
+    inputs: audit.AuditInputs,
+    action: str,
+    *,
+    ruling: str,
+    targets: list[str],
+    replacements: list[dict[str, Any]],
+    seq: int,
+    **overrides: Any,
+) -> dict[str, Any]:
+    record = {
+        "record_type": "correction",
+        "record_id": _record_id(seq),
+        "seq": seq,
+        "attempt_id": inputs.attempt_id,
+        "protocol_version": audit.AUDIT_PROTOCOL_VERSION,
+        "binding": audit.expected_input_binding(inputs),
+        "method_version": audit.AUDIT_METHOD_VERSION,
+        "action": action,
+        "ruling": ruling,
+        "targets": targets,
+        "replacements": replacements,
+        "reason": "read the whole text against what was delivered",
+        "reviewer": "auditor-1",
+        "timestamp": "2026-12-23T10:00:00+00:00",
+    }
+    record.update(overrides)
+    return record
+
+
+def make_signoff(
+    inputs: audit.AuditInputs, records: list[dict[str, Any]], *, seq: int, **overrides: Any
+) -> dict[str, Any]:
+    """A sign-off bound to the ledger exactly as `records` leaves it."""
+    binding = audit.signoff_binding(records, inputs)
+    assert binding is not None, "the ledger needs an extraction before it can be signed"
+    record = {
+        "record_type": "signoff",
+        "record_id": _record_id(seq),
+        "seq": seq,
+        "attempt_id": inputs.attempt_id,
+        "protocol_version": audit.AUDIT_PROTOCOL_VERSION,
+        "binding": binding,
+        "method_version": audit.AUDIT_METHOD_VERSION,
+        "audit_complete": True,
+        "reviewer": "auditor-1",
+        "timestamp": "2026-12-23T11:00:00+00:00",
+    }
+    record.update(overrides)
+    return record
