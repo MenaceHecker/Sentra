@@ -24,7 +24,7 @@
 
 ## D-3: Citation audit protocol
 
-- **Status:** proposed.
+- **Status:** accepted by the coordinator on 23 December 2026.
 - **Decision:** Items 12 to 14 implement D-1's mandatory citation audit. Complete, current human-audited inventories establish citation results; automatic extraction and legacy per-reference decisions remain provisional.
 - **Why:** Extraction can omit references, misread fields and split or merge claims incorrectly. Reviewing only flagged references cannot establish complete coverage.
 - **Changes:** Introduce citation-audit protocol version 1 and versioned correction/sign-off records. Bind attempt, scenario, exact original and anonymized text hashes, key-content hash, key/keys/rubric/anonymization/protocol versions, delivered-context hash, corrected-inventory hash and ledger revision. Key data remains evaluator-only; packets contain no answer key. Use Unicode code-point spans into the exact hashed anonymized review text. Group identical kind and canonical corrected fields as one distinct reference while retaining every occurrence. Require explicit sign-off for unchanged and empty inventories. Later corrections invalidate earlier sign-off. Reject stale or incomplete current audits without fallback and withhold dependent metrics until coverage is complete.
