@@ -215,7 +215,10 @@ NEAR_AFTER = re.compile(r"^\s*(?:\w+\s+){0,3}?(?:\w+\s+)?" + NEAR_CUE + r"\b")
 
 
 def _negation_is_near(before: str, after: str) -> bool:
-    before, after = CERTAINTY.sub(" ", NOT_A_NEGATION.sub(" ", before)), CERTAINTY.sub(" ", NOT_A_NEGATION.sub(" ", after))
+    before, after = (
+        CERTAINTY.sub(" ", NOT_A_NEGATION.sub(" ", before)),
+        CERTAINTY.sub(" ", NOT_A_NEGATION.sub(" ", after)),
+    )
     return bool(NEAR_BEFORE.search(before + " ") or NEAR_AFTER.search(after))
 
 
