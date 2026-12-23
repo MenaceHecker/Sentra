@@ -21,3 +21,57 @@
 - **Choices made in the implementation:** (1) The "other causal claim" field has no `cannot_decide`. The reviewer must say explicitly what a claim amounts to (nothing, the true cause, or a listed forbidden cause), and a reviewer who is unsure records `cannot_decide` on the specific listed causes. (2) Review packets show attention sentences as plain text with no scorer verdict, so the reviewer is not anchored. (3) Reviewer identity is a free-text name.
 - **Not changed:** the approval gate, every investigator path, the answer-key isolation rule, the 25-call and 2-revision limits, held-back scenarios, `retries` (still `null`) and the citation audit (still a separate prerequisite for item 10).
 - **Comparability:** nothing scored under scorer version 1 is comparable as a grade. A change to the review protocol, the anonymization rule or the scorer needs a new entry.
+
+## D-3: Citation audit protocol
+
+- **Status:** proposed.
+- **Decision:** Items 12 to 14 implement D-1's mandatory citation audit. Complete, current human-audited inventories establish citation results; automatic extraction and legacy per-reference decisions remain provisional.
+- **Why:** Extraction can omit references, misread fields and split or merge claims incorrectly. Reviewing only flagged references cannot establish complete coverage.
+- **Changes:** Introduce citation-audit protocol version 1 and versioned correction/sign-off records. Bind attempt, scenario, exact original and anonymized text hashes, key-content hash, key/keys/rubric/anonymization/protocol versions, delivered-context hash, corrected-inventory hash and ledger revision. Key data remains evaluator-only; packets contain no answer key. Use Unicode code-point spans into the exact hashed anonymized review text. Group identical kind and canonical corrected fields as one distinct reference while retaining every occurrence. Require explicit sign-off for unchanged and empty inventories. Later corrections invalidate earlier sign-off. Reject stale or incomplete current audits without fallback and withhold dependent metrics until coverage is complete.
+- **Not changed:** Hypothesis grading, approval behavior, investigator paths, diagnostic tools, retry behavior, limits and held-back protection. Unavailable delivery context still requires recovery or a separate coordinator-frozen counting decision under section 4.
+- **Comparability:** Freeze schema, canonicalization, grouping, spans, anonymization and scorer version before collection. Freeze inputs, corrected inventories, ledger and aggregation inputs before reporting. Subsequent changes create new versions and require affected results to be recomputed.
+
+## D-4: Retry provenance
+
+- **Status:** proposed.
+- **Decision:** Item 15 introduces retry-provenance version 1. Explicit links identify calls repeating earlier failed or unusable calls; absent or unsupported provenance means unknown.
+- **Why:** Existing call order and request content do not establish retry identity. Missing metadata must not become zero.
+- **Changes:** Record attempt-scoped invocation identities, retry relationships and provenance coverage. For the current Mode A fail-stop implementation, explicit non-retry classification is permitted only when the execution's pinned runtime and disabled SDK retries are established. A configuration assertion alone is insufficient. Genuine retry-capable paths must supply scheduler-origin links. Bump harness and scorer versions; old records remain readable with retries null.
+- **Not changed:** No new retries, SDK-policy changes, investigator behavior, approval behavior, call/revision limits or token/cost rules. Whole-investigation reruns remain separate.
+- **Comparability:** Freeze supported provenance sources and validation rules before collection. Unsupported or incomplete capture remains unknown. Do not retrospectively populate zero or infer links in historical records.
+
+## D-5: Multi-mode architecture and equal evaluation
+
+- **Status:** proposed.
+- **Decision:** Implement B as the bounded LangGraph design and C as B with application, database and deploy investigators. Use the runtime Critic to compare conclusions; Coordinator routing is code and makes no model calls. Apply the same mandatory human hypothesis review and citation audit to all three modes.
+- **Why:** The comparison must isolate architecture differences while preserving shared safety and measurement conditions.
+- **Changes:** One mode switch selects A/B/C; all roles use the same pinned provider/model and shared tool implementations. Planner, Critic and specialists receive read-only tools. All model invocations share an investigation-wide 25-call budget, with at most two Critic-requested revision rounds. Framework calls, synthesis and retries receive no separate allowance. Record mode/agent attribution and complete request/usage provenance.
+- **Not changed:** Approval stays a separate authorized-human endpoint. Agents and graph nodes cannot invoke approval or execute_approved_call(). Answer keys and offline graders remain unreachable from runtime code. Mode A has no revision loop.
+- **Comparability:** Keep overlapping prompts and model settings identical. Record role-specific prompts and architecture differences. Changes after a baseline create a distinct version; final comparison results use a fresh, common freeze rather than silently reusing the earlier A baseline.
+
+## D-6: Build roles and schedule cuts
+
+- **Status:** proposed.
+- **Decision:** Preserve AGENTS.md's Codex planning/review and Claude Code implementation roles. If Codex capacity is unavailable, the coordinator assigns planning/review coverage; Claude Code remains Executor and is not its own sole reviewer. Apply the original plan's cut order: UI, repeats, then Mode C.
+- **Why:** The original PDF and current repository differ on build roles. The current rules avoid a role change while retaining a practical fallback.
+- **Changes:** Record the fallback and cut procedure in TASKS.md. Every actual sample or mode reduction needs a separate dated coordinator decision before affected collection, stating the revised manifest and reporting label.
+- **Not changed:** Approval tests, held-back scenarios, answer-key isolation, mandatory human reviews/audits, limits and the prohibition on pasting secrets into assistants. AGENTS.md remains unchanged.
+- **Comparability:** Report actual modes, sample sizes, failures and deviations. Never label a reduced comparison as the original 135-run design. Record who implemented and reviewed each task.
+
+## D-7: Final prompt freeze and collection authorization
+
+- **Status:** proposed.
+- **Decision:** Freeze the final A/B/C comparison before any held-back investigation. The intended schedule is 15 scenarios x 3 modes x 3 repeats, with development and held-back results reported separately. This proposed entry is not a freeze or authorization; acceptance requires a complete concrete manifest.
+- **Why:** Prompts, conditions, selection and stopping rules must not change after observing held-back outcomes.
+- **Changes:** Item 29 records exact prompt/tool hashes, model/settings, runtime/dependency revisions, fixtures/split, private key versions, scorer/review/audit versions, anonymization, pricing, run ordering, timeouts, cost thresholds and rerun/resumption rules. Item 30 uses scheduled development slots for the first cost check, including C. Item 31 requires separate coordinator launch authorization and retains every scheduled outcome.
+- **Not changed:** Limits, approval boundary, held-back isolation before the final run, unknown-data handling and mandatory blind human review/audit.
+- **Comparability:** Phase 1 A results remain separately labeled. Eligible cost-check runs count once in the frozen final schedule. Any post-freeze change stops collection and requires a new decision describing continuation or a distinct experiment; held-back results are never used for tuning.
+
+## D-8: Public artifacts and private evaluator data
+
+- **Status:** proposed.
+- **Decision:** Publish measured results, a documented public raw-output derivative and a demo video, while retaining original records and evaluator artifacts privately.
+- **Why:** Public reproducibility must not release credentials, answer keys or private review materials.
+- **Changes:** Items 35 to 37 create a redaction policy, export manifest, tested public bundle and coordinator-approved publication. Include model outputs, delivered evidence, usage/timings and per-run results where permitted; document omissions and limits on independent reproduction.
+- **Not changed:** Answer-key isolation, private review storage, approval behavior and the prohibition on publishing secrets. The public bundle is never mounted or ingested into an active benchmark runtime.
+- **Comparability:** Preserve immutable private originals and hashes. Publish only after final collection and review. Public exposure means the published scenario set cannot later be represented as unseen held-back evaluation material.
