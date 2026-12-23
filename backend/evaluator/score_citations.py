@@ -266,7 +266,9 @@ class Unclassified:
 
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
 HEX = re.compile(r"(?<![\w-])(?:sha[=: ]\s*)?([0-9a-f]{7,40})(?![\w-])", re.IGNORECASE)
-VERSION = re.compile(r"(?<![\w.])v?(\d+(?:\.\d+){2,}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?!\w|\.\d)")
+VERSION = re.compile(
+    r"(?<![\w.])v?(\d+(?:\.\d+){2,}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?!\w|\.\d)"
+)
 QUOTED = re.compile(r"[“\"‘`]([^”\"’`]{1,200})[”\"’`]|(?<![A-Za-z])'([^']{1,200})'(?![A-Za-z])")
 LINES = re.compile(r"\bl(?:ines?)?\s*(\d+)(?:\s*(?:-|–|—|to|through)\s*(\d+))?", re.IGNORECASE)
 WINDOW = re.compile(
@@ -290,8 +292,7 @@ QUOTED_VALUE = re.compile(
     r"(?:[-+]?\.?\d|(?=" + NUMBER_WORDS + r"\b))(?:[^\s\"“”‘’'`]|,(?=\d))*(?:\s*%)?", re.IGNORECASE
 )
 CLOCK_TIME = re.compile(
-    r"\b(?:at|until|till|since)\s+"
-    r"(\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?![\d:])",
+    r"\b(?:at|until|till|since)\s+" r"(\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?![\d:])",
     re.IGNORECASE,
 )
 METRIC_NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?")
@@ -438,7 +439,7 @@ def extract_references(text: str, blocks: list[Block], sentences: list[str]) -> 
         # deploy: a SHA (with a digit and a letter, or marked "sha") or a version
         # A quote in a sentence about a log is a log fragment: whatever ids it contains are checked with it, not
         # again as a second deploy citation.
-        def _log_fragment(m: re.Match[str]) -> bool:
+        def _log_fragment(m: re.Match[str], scrub: str = scrub) -> bool:
             led_in = DEPLOY_CUE.search(scrub[max(0, m.start() - 40) : m.start()].casefold())
             if led_in and LOG_CUE.search(led_in.group(0)):
                 led_in = None  # 'the deploy log says "..."' attributes the quote to a log
@@ -528,7 +529,8 @@ def extract_references(text: str, blocks: list[Block], sentences: list[str]) -> 
             if n not in TOOL_NAMES and n not in names and (n in metric_names or n in explicit or n not in other_text)
         ]
         window = WINDOW.search(scrub)
-        def _attribution(position: int) -> str:
+
+        def _attribution(position: int, scrub: str = scrub, names: list[str] = names) -> str:
             """Whether a value-like quote ("5", "999") is a metric value, a log message, or cannot be told. With no
             metric named it is a log message if the sentence is about a log and otherwise unattached. With a metric
             named it is decided on the stretch the quote sits in (after the last "and", "but", "while", comma or
@@ -538,7 +540,9 @@ def extract_references(text: str, blocks: list[Block], sentences: list[str]) -> 
             before = scrub[:position].casefold()
             name_spans = [m.span() for n in names for m in re.finditer(re.escape(n), before)]
             cues = [
-                c for c in LOG_CUE.finditer(scrub.casefold()) if not any(a <= c.start() and c.end() <= b for a, b in name_spans)
+                c
+                for c in LOG_CUE.finditer(scrub.casefold())
+                if not any(a <= c.start() and c.end() <= b for a, b in name_spans)
             ]  # a log word that is part of a metric's name ("error") is the metric
             if not names:
                 # No metric is named, so the number cannot be a metric value: it is a log message if the sentence
@@ -554,12 +558,14 @@ def extract_references(text: str, blocks: list[Block], sentences: list[str]) -> 
                 return "log"
             return "unclear"
 
-        def _is_value_quote(m: re.Match[str]) -> bool:
+        def _is_value_quote(m: re.Match[str], names: list[str] = names) -> bool:
             content = (m.group(1) or m.group(2)).strip()
             # A number word ("Two", "Ten") is a value only beside a named metric; elsewhere it is a title or prose.
             return bool(QUOTED_VALUE.fullmatch(content)) and (bool(names) or bool(re.search(r"\d", content)))
 
-        unclear_quotes = [m for m in QUOTED.finditer(scrub) if _is_value_quote(m) and _attribution(m.start()) == "unclear"]
+        unclear_quotes = [
+            m for m in QUOTED.finditer(scrub) if _is_value_quote(m) and _attribution(m.start()) == "unclear"
+        ]
         if unclear_quotes:
             flag(sentence, "a quoted number could be a metric value or a log message")
             found_here = True
@@ -578,7 +584,9 @@ def extract_references(text: str, blocks: list[Block], sentences: list[str]) -> 
                 for m in CLOCK_TIME.finditer(scrub)
                 # "at 10:05" is a time, but "was at 5:30" or "peaked at 5:30" may be a value, so it is left to the
                 # completeness check below.
-                if not re.search(r"(?:\bwas|\bis|\bare|\bwere|\bpeak\w*|\breached|\bvalue|=|:)\s*$", scrub[: m.start()].casefold())
+                if not re.search(
+                    r"(?:\bwas|\bis|\bare|\bwere|\bpeak\w*|\breached|\bvalue|=|:)\s*$", scrub[: m.start()].casefold()
+                )
             ),
             *((m.span() for m in line_matches) if runbook_cue else ()),  # line ranges are checked as runbook refs
             *(  # and versions as deploy references, but only ones really extracted, and not one in value position
@@ -612,14 +620,25 @@ def extract_references(text: str, blocks: list[Block], sentences: list[str]) -> 
                 if not any(a <= m.start() and m.end() <= b for _, (a, b) in tokens):
                     flag(sentence, f"a number word ({m.group(0)}) in a metric sentence is not accounted for")
                     found_here = True
-            if any(unicodedata.category(ch).startswith("N") and not ch.isascii() and not ch.isdecimal() for ch in value_text):
-                flag(sentence, "a numeral the rules cannot read (a fraction, superscript or similar) is in a metric sentence")
+            if any(
+                unicodedata.category(ch).startswith("N") and not ch.isascii() and not ch.isdecimal()
+                for ch in value_text
+            ):
+                flag(
+                    sentence,
+                    "a numeral the rules cannot read (a fraction, superscript or similar) is in a metric sentence",
+                )
                 found_here = True
             for m in QUOTED.finditer(scrub):
                 content = (m.group(1) or m.group(2)).strip()
-                has_number = re.search(r"\d", content) or re.search(r"\b" + NUMBER_WORDS + r"\b", content, re.IGNORECASE)
+                has_number = re.search(r"\d", content) or re.search(
+                    r"\b" + NUMBER_WORDS + r"\b", content, re.IGNORECASE
+                )
                 if has_number and not _is_value_quote(m) and _attribution(m.start()) == "value":
-                    flag(sentence, "quoted text with a number sits in a metric sentence and is not a value the rules read")
+                    flag(
+                        sentence,
+                        "quoted text with a number sits in a metric sentence and is not a value the rules read",
+                    )
                     found_here = True
             # Every other number-like token in a metric sentence ("5 then 7", "was 5 over 3 minutes") is one the
             # value rules did not account for, so a human looks rather than the rest being trusted.
