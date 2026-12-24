@@ -95,7 +95,7 @@ def test_a_signed_audit_gives_the_result_of_record_and_groups_repeats(world: dic
     summary = scores["summary"]["overall"]["citations"]
     assert summary["final"] is True and summary["results"] == {"pass": 1, "fail": 0, "none": 0}
     assert summary["integrity"] == {"pass_runs": 1, "runs_with_a_hypothesis": 1, "value": 1.0}
-    assert scores["scorer_version"] == "3"
+    assert scores["scorer_version"] == sr.SCORER_VERSION
 
 
 def test_a_correction_replaces_the_automatic_reading_and_needs_a_new_signoff(world: dict[str, Path]) -> None:
