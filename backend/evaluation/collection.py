@@ -50,7 +50,8 @@ from evaluation.intake import intake_for
 from evaluation.records import RecordWriter, failed_attempts  # noqa: F401
 from evaluation.selection import PlannedAttempt
 
-HARNESS_VERSION = "1"
+HARNESS_VERSION = "2"
+RETRY_PROVENANCE_VERSION = 1
 BASELINE_TICKS = 60
 FAULT_TICKS = 30
 TICK_SECONDS = 60.0
@@ -396,8 +397,15 @@ def collect_investigation(engine: Engine, incident_id: str) -> dict[str, Any]:
                     "error_kind": attempt.get("error_kind"),
                     "usage": call,
                     "context_sent": contexts.get(number),
+                    "provenance": attempt.get("provenance"),
                 }
             )
+        outcome_rows = sum(1 for action, _ in rows if action == "llm_attempt")
+        covered = (
+            bool(model_calls)
+            and outcome_rows == len(model_calls)
+            and all(isinstance(c["provenance"], dict) for c in model_calls)
+        )
         hypothesis_events = [d for action, d in rows if action == "hypothesis_generated"]
         # Evidence reached the model only if a later request was really sent after the call that gathered it.
         # A request recorded for an attempt that failed before sending (a preflight failure) was not sent.
@@ -436,6 +444,10 @@ def collect_investigation(engine: Engine, incident_id: str) -> dict[str, Any]:
             "hypotheses": hypothesis_rows,
             "proposals": [t for t in tool_rows if t["is_side_effecting"]],
             "model_calls": model_calls,
+            "retry_provenance": {
+                "version": RETRY_PROVENANCE_VERSION,
+                "coverage": "complete" if covered else "incomplete",
+            },
             "counted_model_calls": sum(1 for c in model_calls if c["counted"]),
             "final_text": next((d.get("final_text") for d in hypothesis_events if "final_text" in d), None),
             "confidence_stated": next((d.get("confidence_stated") for d in hypothesis_events), None),
@@ -593,6 +605,8 @@ def run_attempt(
         # investigation produced in the record.
         collected = collect_investigation(env.engine, incident_id)
         record["investigation"] = collected
+        if termination is not None and not termination["verified"] and "retry_provenance" in collected:
+            collected["retry_provenance"]["coverage"] = "incomplete"  # more calls may still be made
         record["undelivered_citations"] = undelivered_citations(collected)
         if termination is not None and not termination["verified"]:
             raise TerminationUnverified("the investigation was not shown to have stopped after its stream ended")
