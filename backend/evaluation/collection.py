@@ -19,6 +19,7 @@ A failed attempt is kept as a failed attempt. A rerun is a new attempt that name
 
 from __future__ import annotations
 
+import argparse
 import json
 import time
 import traceback
@@ -47,10 +48,10 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from evaluation.intake import intake_for
-from evaluation.records import RecordWriter, failed_attempts  # noqa: F401
+from evaluation.records import VERSION_TAG, RecordWriter, failed_attempts  # noqa: F401
 from evaluation.selection import PlannedAttempt
 
-HARNESS_VERSION = "2"
+HARNESS_VERSION = "3"
 RETRY_PROVENANCE_VERSION = 1
 BASELINE_TICKS = 60
 FAULT_TICKS = 30
@@ -63,6 +64,14 @@ EVAL_PASSWORD = "evaluation-harness-password"  # a local harness account on a lo
 # ---------------------------------------------------------------------------
 # Failures that decide what happens to the sweep
 # ---------------------------------------------------------------------------
+
+
+def declared_version(value: str) -> str:
+    """A version given on the command line. It is recorded as given; only the scorer, which holds the frozen keys,
+    can say whether it is the right one."""
+    if not VERSION_TAG.fullmatch(value):
+        raise argparse.ArgumentTypeError("must be 1 to 64 letters, digits, dots, underscores or hyphens")
+    return value
 
 
 class HarnessStop(Exception):
@@ -543,6 +552,9 @@ class Harness:
     termination_wait_seconds: float = 180.0
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
+    # Declared by whoever launches the sweep. The runtime has no source of its own: the rubric belongs to the
+    # evaluator, whose files the harness does not read. None stays None in the records.
+    rubric_version: str | None = None
 
 
 def run_attempt(
@@ -562,6 +574,7 @@ def run_attempt(
             "kind": scenario.kind,
             "repeat": attempt.repeat,
             "rerun_of": rerun_of,
+            "rubric_version": env.rubric_version,
             "config": run_config(),
         },
     )
