@@ -48,7 +48,13 @@ from sqlalchemy.orm import Session
 from app.agent.budget import MODEL_CALL_CEILING, BudgetExhausted, ModelCallBudget
 from app.agent.context import format_tool_result_for_context
 from app.agent.prompts import build_initial_messages, build_tool_schemas
-from app.agent.provider import PreflightError, ProviderResponse, call_llm
+from app.agent.provider import (
+    PreflightError,
+    ProviderResponse,
+    call_llm,
+    client_evidence,
+    reset_client_evidence,
+)
 from app.audit import write_audit, write_status_change
 from app.config import get_settings
 from app.models import Evidence, Hypothesis, HypothesisCitation, Incident, ToolCall
@@ -185,6 +191,21 @@ def _llm_call_detail(settings: Any, response: ProviderResponse, iteration: int) 
 # ---------------------------------------------------------------------------
 
 
+def _provenance(settings: Any, invocation_id: str) -> dict[str, Any]:
+    """Retry provenance for one `llm_attempt` row, in evaluation mode only."""
+    if not settings.evaluation_mode:
+        return {}
+    return {
+        "provenance": {
+            "invocation_id": invocation_id,
+            "scheduler": "fail_stop_loop",
+            "scheduler_version": 1,
+            "retry": {"classification": "not_retry", "of": None},
+            "client": client_evidence(),
+        }
+    }
+
+
 def _save_evidence(
     db: Session,
     incident_id: uuid.UUID,
@@ -295,6 +316,11 @@ def run_investigation(
     while iterations < MAX_TOOL_ITERATIONS:
         iterations += 1
 
+        # Identifies this invocation in evaluation records. This loop stops at the first failure and never
+        # repeats a call, so it classifies each one as not a retry. A new identity is made for every pass.
+        invocation_id = uuid.uuid4().hex
+        reset_client_evidence()
+
         # Every model call is counted against the ceiling, retries and failures included. At the ceiling the
         # call is refused before it is sent, and the investigation ends as a failure, never as a result.
         try:
@@ -310,6 +336,7 @@ def run_investigation(
                     "outcome": "budget_exhausted",
                     "counted": False,
                     "ceiling": budget.ceiling,
+                    **_provenance(settings, invocation_id),
                 },
             )
             write_audit(db, incident_id, "system", "llm_error", {"message": str(exc), "kind": "budget_exhausted"})
@@ -341,7 +368,13 @@ def run_investigation(
                 incident_id,
                 "system",
                 "llm_attempt",
-                {"attempt_no": attempt_no, "outcome": "preflight_error", "counted": False, "ceiling": budget.ceiling},
+                {
+                    "attempt_no": attempt_no,
+                    "outcome": "preflight_error",
+                    "counted": False,
+                    "ceiling": budget.ceiling,
+                    **_provenance(settings, invocation_id),
+                },
             )
             write_audit(
                 db,
@@ -367,6 +400,7 @@ def run_investigation(
                     "counted": True,
                     "elapsed_ms": round((time.monotonic() - started) * 1000),
                     "ceiling": budget.ceiling,
+                    **_provenance(settings, invocation_id),
                 },
             )
             write_audit(db, incident_id, "system", "llm_error", {"message": str(exc), "iteration": iterations})
@@ -386,6 +420,7 @@ def run_investigation(
                 "elapsed_ms": round((time.monotonic() - started) * 1000),
                 "error_kind": response.error_kind,
                 "ceiling": budget.ceiling,
+                **_provenance(settings, invocation_id),
             },
         )
 
