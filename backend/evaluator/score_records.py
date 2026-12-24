@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from evaluation.records import RecordError, read_records
+from evaluation.records import VERSION_TAG, RecordError, read_records
 
 from evaluator import score_audit as audit
 from evaluator import score_citations as cites
@@ -26,7 +26,7 @@ from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "4"
+SCORER_VERSION = "6"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
@@ -713,14 +713,15 @@ def _provenance(attempt: Attempt, key: AnswerKey, ctx: Context) -> dict[str, Any
     else:
         fixture = "mismatch"
     fixture_id = setup.get("fixture_id") if isinstance(setup, dict) else None
-    rubric_in_record = next(
-        (v for v in ((attempt.finished or {}).get("rubric_version"), attempt.started.get("rubric_version")) if v), None
-    )
-    rubric = (
-        "absent_in_record"
-        if rubric_in_record is None
-        else ("match" if rubric_in_record == key.rubric_version else "mismatch")
-    )
+    # Only the value declared at launch counts. Collection writes it nowhere else, so a later record cannot
+    # supply or replace it.
+    rubric_in_record = attempt.started.get("rubric_version")
+    if rubric_in_record in (None, ""):
+        rubric = "absent_in_record"
+    elif not (isinstance(rubric_in_record, str) and VERSION_TAG.fullmatch(rubric_in_record)):
+        rubric = "mismatch"  # collection cannot have declared it, even if the keys hold the same text
+    else:
+        rubric = "match" if rubric_in_record == key.rubric_version else "mismatch"
     return {
         "fixture_version_check": fixture,
         "fixture_version_in_record": record_fixture,
