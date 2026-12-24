@@ -19,6 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from evaluation.selection import PlannedAttempt, SelectionError, load_manifest, select_attempts  # noqa: E402
 
 
+def _version(value: str) -> str:
+    # Imported when used, so parsing a command without it never loads the backend.
+    from evaluation.collection import declared_version
+
+    return declared_version(value)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--from-records", required=True)
@@ -30,6 +37,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--attempt", action="append", default=None, help="only these attempt ids")
     parser.add_argument("--records-dir", default=None)
+    parser.add_argument(
+        "--rubric-version",
+        default=None,
+        type=_version,
+        help="the frozen keys' rubric version, recorded with every attempt",
+    )
     parser.add_argument("--backend-url", default="http://localhost:8000")
     parser.add_argument("--sse-timeout", type=float, default=600.0)
     parser.add_argument("--dry-run", action="store_true")
@@ -92,6 +105,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             env = Harness(
                 engine=engine, sim=sim, http=GuardedHttp(client), writer=writer, sse_timeout_seconds=args.sse_timeout
             )
+            env.rubric_version = args.rubric_version
+            if env.rubric_version is None:
+                print("WARNING: no --rubric-version, so these runs will be scored as unverified provenance")
             outcome = run_sweep(env, plan, manifest_version=manifest["manifest_version"], rerun_of=links)
     finally:
         sim.close()
