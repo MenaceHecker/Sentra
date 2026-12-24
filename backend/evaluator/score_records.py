@@ -290,7 +290,7 @@ def load_decisions(path: Path | None) -> tuple[dict[tuple[str, str], dict[str, A
         item: Any = None
         try:
             item = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             pass
         ok = isinstance(item, dict) and all(
             isinstance(item.get(k), str) and item[k]
