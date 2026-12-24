@@ -898,3 +898,115 @@ def test_a_malformed_frame_means_the_stream_capture_is_incomplete(env: Harness, 
 
     assert status == "sse_failed" and record["sse"]["parse_errors"] == 1
     assert record["investigation"]["hypotheses"]  # kept, but not reported as a clean completion
+
+
+# --- retry provenance, through the real Claude adapter and SDK (TASKS.md item 15) --------------------------------
+
+
+def claude_over(monkeypatch: pytest.MonkeyPatch, status: int) -> list[str]:
+    """The real adapter and SDK over a transport that always answers `status`. Returns the requests sent."""
+    import anthropic
+    import httpx2  # the transport library this SDK version is built on
+
+    sent: list[str] = []
+
+    def answer(request: Any) -> Any:
+        sent.append(request.url.path)
+        body = {
+            "id": "m",
+            "type": "message",
+            "role": "assistant",
+            "model": "m",
+            "content": [{"type": "text", "text": GOOD_HYPOTHESIS}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        return httpx2.Response(status, json=body if status == 200 else {"error": {"type": "x", "message": "x"}})
+
+    real = anthropic.Anthropic
+
+    def client(**kwargs: Any) -> Any:
+        return real(**{**kwargs, "api_key": "test"}, http_client=httpx2.Client(transport=httpx2.MockTransport(answer)))
+
+    monkeypatch.setattr(anthropic, "Anthropic", client)
+    monkeypatch.setattr(get_settings(), "llm_provider", "anthropic")
+    return sent
+
+
+@pytest.mark.parametrize("status", [200, 429, 500])
+def test_a_real_claude_call_is_sent_once_and_recorded_with_its_retry_setting(
+    env: Harness, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    from evaluator import score_records
+
+    sent = claude_over(monkeypatch, status)
+
+    run_attempt(env, planned("checkout-500s"))
+
+    investigation = finished(env)[0]["investigation"]
+    assert len(sent) == 1
+    (only,) = investigation["model_calls"]
+    assert only["provenance"]["client"] == {
+        "provider": "anthropic",
+        "sdk": "anthropic",
+        "sdk_version": "2.23.0",
+        "max_retries": 0,
+    }
+    assert only["provenance"]["retry"] == {"classification": "not_retry", "of": None}
+    assert investigation["retry_provenance"] == {"version": 1, "coverage": "complete"}
+    assert score_records.retry_accounting(investigation)[:2] == (0, "established")
+
+
+def test_a_fake_model_leaves_retries_unknown(env: Harness, model: Model) -> None:
+    from evaluator import score_records
+
+    run_attempt(env, planned("checkout-500s"))
+
+    investigation = finished(env)[0]["investigation"]
+    identities = [c["provenance"]["invocation_id"] for c in investigation["model_calls"]]
+    assert len(set(identities)) == len(identities) == 2
+    assert score_records.retry_accounting(investigation)[:2] == (None, "unsupported")
+
+
+def test_a_preflight_failure_is_covered_and_is_not_a_retry(env: Harness, model: Model) -> None:
+    from app.agent.provider import PreflightError
+    from evaluator import score_records
+
+    model.script = [PreflightError("no key")]
+
+    run_attempt(env, planned("checkout-500s"))
+
+    investigation = finished(env)[0]["investigation"]
+    (only,) = investigation["model_calls"]
+    assert only["counted"] is False and only["provenance"]["client"] is None
+    assert score_records.retry_accounting(investigation)[:2] == (0, "established")
+
+
+def test_a_call_with_no_outcome_row_makes_coverage_incomplete(env: Harness, model: Model) -> None:
+    from app.models import AuditLog
+
+    run_attempt(env, planned("checkout-500s"))
+    incident_id = finished(env)[0]["intake"]["incident_id"]
+    with Session(bind=env.engine) as db:
+        rows = db.scalars(sa.select(AuditLog).where(AuditLog.action == "llm_attempt")).all()
+        db.delete(rows[-1])
+        db.commit()
+
+    collected = collection.collect_investigation(env.engine, incident_id)
+
+    assert collected["retry_provenance"]["coverage"] == "incomplete"
+
+
+def test_the_transport_control_sees_every_send_when_retries_are_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without this, "sent once" could mean the transport cannot see a retry at all."""
+    import anthropic
+
+    sent = claude_over(monkeypatch, 500)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    with pytest.raises(anthropic.InternalServerError):
+        anthropic.Anthropic(max_retries=2).messages.create(
+            model="m", max_tokens=1, messages=[{"role": "user", "content": "x"}]
+        )
+
+    assert len(sent) == 3
