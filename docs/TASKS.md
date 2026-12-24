@@ -121,6 +121,8 @@ Flags: GATE = touches the approval boundary; LEAK = could expose answers or held
 
     Dependencies: 9, 11, 14, 15 and 16, with D-2, D-3 and D-4 accepted and the applicable procedure frozen before collection.
 
+    First-run procedure: [`mode-a-baseline-runbook.md`](mode-a-baseline-runbook.md). It is a checklist, not collection authorization.
+
 11. Make human review authoritative for hypothesis grading in the offline scorer — LEAK
 
     Implement the hypothesis-review part of decision D-1 (docs/decision-log.md) in backend/evaluator, on branch task-13-human-review-scoring (branch numbers differ from item numbers). Whole-hypothesis human rulings become the grade of record; automatic readings stay as provisional annotations. The citation audit is not in this item (see below).
