@@ -1010,3 +1010,30 @@ def test_the_transport_control_sees_every_send_when_retries_are_on(monkeypatch: 
         )
 
     assert len(sent) == 3
+
+
+def test_the_declared_rubric_version_and_the_simulators_versions_are_recorded(env: Harness, model: Model) -> None:
+    env.sim.response_overrides = {"fixture_version": "g-test"}
+    env.rubric_version = "r-test"
+
+    run_attempt(env, planned("checkout-500s"))
+
+    records = read_records(env.writer.path)
+    started = next(r for r in records if r["type"] == "attempt_started")
+    assert started["rubric_version"] == "r-test"
+    assert finished(env)[0]["setup"]["fixture_version"] == "g-test"
+
+
+def test_versions_the_runtime_cannot_establish_are_recorded_as_unknown(env: Harness, model: Model) -> None:
+    run_attempt(env, planned("checkout-500s"))
+
+    started = next(r for r in read_records(env.writer.path) if r["type"] == "attempt_started")
+    assert started["rubric_version"] is None and finished(env)[0]["setup"]["fixture_version"] is None
+
+
+@pytest.mark.parametrize("bad", ["", 3])
+def test_a_generated_setup_with_an_unusable_version_is_refused(env: Harness, model: Model, bad: Any) -> None:
+    env.sim.response_overrides = {"fixture_version": bad}
+
+    with pytest.raises(collection.HarnessStop):
+        run_attempt(env, planned("checkout-500s"))

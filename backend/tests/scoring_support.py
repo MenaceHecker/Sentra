@@ -298,9 +298,10 @@ def good_attempt(
     if verified:
         kwargs["fixture_version"] = "d1"
     end = finished(aid(n), scenario_id, inv=inv, **kwargs)
+    start = started(aid(n), scenario_id)
     if verified:
-        end["rubric_version"] = "r1"
-    return started(aid(n), scenario_id), end
+        start["rubric_version"] = "r1"
+    return start, end
 
 
 # --- citation audit ledger (docs/TASKS.md item 12) ---------------------------------------------------------------

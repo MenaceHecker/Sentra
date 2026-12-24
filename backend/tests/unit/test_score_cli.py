@@ -247,7 +247,7 @@ def test_the_scores_file_carries_provenance_and_names_the_item_8_blockers(
 
 def test_no_blocker_is_reported_when_the_records_carry_matching_versions(world: dict[str, Path]) -> None:
     start, end = good_attempt(1, fixture_version="d1")
-    end["rubric_version"] = "r1"
+    start["rubric_version"] = "r1"
 
     assert run(world, [sweep(world, "s1", [(start, end)])]) == 0
 

@@ -31,10 +31,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--records-dir", default=None, help="absolute directory outside the repo (or SENTRA_RUN_RECORDS_DIR)"
     )
+    parser.add_argument(
+        "--rubric-version",
+        default=None,
+        type=_version,
+        help="the frozen keys' rubric version, recorded with every attempt",
+    )
     parser.add_argument("--backend-url", default="http://localhost:8000")
     parser.add_argument("--sse-timeout", type=float, default=600.0)
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit; nothing is touched")
     return parser
+
+
+def _version(value: str) -> str:
+    # Imported when used, so parsing a command without it never loads the backend.
+    from evaluation.collection import declared_version
+
+    return declared_version(value)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -70,6 +83,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             env = Harness(
                 engine=engine, sim=sim, http=GuardedHttp(client), writer=writer, sse_timeout_seconds=args.sse_timeout
             )
+            env.rubric_version = args.rubric_version
+            if env.rubric_version is None:
+                print("WARNING: no --rubric-version, so these runs will be scored as unverified provenance")
             outcome = run_sweep(env, plan, manifest_version=manifest_version)
     finally:
         sim.close()

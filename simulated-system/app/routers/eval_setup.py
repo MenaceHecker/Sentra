@@ -51,7 +51,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.config import get_settings
 from app.fixture_engine import FINE_END, FINE_START, FINE_TICK_SECONDS, Rendered, render
 from app.fixture_loader import FixtureError, load_fixture
-from app.generator import _tick_service, tick
+from app.generator import GENERATOR_VERSION, _tick_service, tick
 from app.seed import seed_deploy_history
 from app.state import Deploy, LogEntry, MetricPoint, Store, store
 
@@ -206,6 +206,7 @@ def setup(request: SetupRequest) -> SetupResponse:
                 staging, fixture_version = _build_fixture_baseline(request)
             else:
                 staging = _build_baseline(request)
+                fixture_version = GENERATOR_VERSION
         except FixtureError as exc:
             failure = HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"Setup failed: {exc}")
         except Exception as exc:
