@@ -92,7 +92,7 @@ def read_records(path: Path) -> list[dict[str, Any]]:
         record: Any = None
         try:
             record = json.loads(chunk.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):
             pass
         if isinstance(record, dict) and number < last:
             records.append(record)
