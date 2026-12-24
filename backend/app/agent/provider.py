@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +31,20 @@ class PreflightError(Exception):
     call. Anything that fails once a request may have left (a timeout, an API error, an unusable answer)
     is not a preflight error and is counted.
     """
+
+
+# What the client that is about to send a request was actually set to do, read from the client object itself.
+# Recorded per call so a run can show whether the SDK could have repeated a request on its own. Only the Claude
+# adapter reports it; a call with nothing here has unknown retry behaviour.
+_client_evidence: ContextVar[dict[str, Any] | None] = ContextVar("client_evidence", default=None)
+
+
+def reset_client_evidence() -> None:
+    _client_evidence.set(None)
+
+
+def client_evidence() -> dict[str, Any] | None:
+    return _client_evidence.get()
 
 
 @dataclass
@@ -602,6 +617,14 @@ def call_claude(
         raise PreflightError(f"could not prepare the Claude request: {exc}") from exc
 
     logger.debug("LLM request | model=%s messages=%d tools=%d", model, len(claude_messages), len(tool_schemas))
+    _client_evidence.set(
+        {
+            "provider": "anthropic",
+            "sdk": "anthropic",
+            "sdk_version": getattr(anthropic, "__version__", None),
+            "max_retries": getattr(client, "max_retries", None),
+        }
+    )
     resp = client.messages.create(**kwargs)
     return _normalise_claude_response(resp)
 
