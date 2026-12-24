@@ -412,9 +412,8 @@ def test_remediation_reset_waits_for_the_store_lock(client: TestClient) -> None:
     assert store.services["checkout-service"].active_scenario is None
 
 
-def test_timer_tick_waiting_on_the_store_lock_does_not_block_the_event_loop(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("clean_store")
+def test_timer_tick_waiting_on_the_store_lock_does_not_block_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
 
     from app import main
@@ -457,9 +456,8 @@ def test_timer_tick_waiting_on_the_store_lock_does_not_block_the_event_loop(
     assert progress == [(index, False) for index in range(5)], "the event loop was blocked by the waiting tick"
 
 
-def test_shutdown_waits_for_an_in_flight_tick_and_nothing_changes_after_it(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("clean_store")
+def test_shutdown_waits_for_an_in_flight_tick_and_nothing_changes_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
 
     from app import main
@@ -504,8 +502,9 @@ def test_shutdown_waits_for_an_in_flight_tick_and_nothing_changes_after_it(
 
 
 @pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.usefixtures("clean_store")
 def test_lifespan_exit_waits_for_an_in_flight_tick_and_stops_ticking_even_on_error(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, raises: bool
+    monkeypatch: pytest.MonkeyPatch, raises: bool
 ) -> None:
     """Drives the real lifespan, not the loop directly: exiting it, normally or
     with an exception thrown through it, must wait for a tick in flight and then
