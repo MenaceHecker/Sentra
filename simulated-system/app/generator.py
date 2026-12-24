@@ -5,6 +5,10 @@ from datetime import datetime
 from app.scenarios import SCENARIOS
 from app.state import LogEntry, MetricPoint, ServiceState, Store
 
+# The version of what this generator and its scenarios produce, reported at evaluation setup and recorded with
+# each run. Change it whenever their seeded output changes; a test pins the output to it.
+GENERATOR_VERSION = "g1"
+
 BASELINE_ERROR_RATE = 0.01
 BASELINE_LATENCY_P50_MS = 110.0
 BASELINE_REQUEST_COUNT_RANGE = (30, 70)
