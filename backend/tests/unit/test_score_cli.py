@@ -119,7 +119,7 @@ def test_corrupt_records_are_refused_before_any_key_is_read(world: dict[str, Pat
     assert run(world, [records]) == 1 and keys_read == []
 
 
-def test_the_positive_control_a_valid_run_does_read_the_keys_once_and_writes_three_files(
+def test_the_positive_control_a_valid_run_does_read_the_keys_once_and_writes_four_files(
     world: dict[str, Path], keys_read: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     records = sweep(world, "s1", [good_attempt(1), good_attempt(2, "payments-timeout")])
@@ -129,6 +129,7 @@ def test_the_positive_control_a_valid_run_does_read_the_keys_once_and_writes_thr
     assert keys_read == ["read"]
     assert sorted(p.name.split(".", 1)[1] for p in world["out"].iterdir()) == [
         "cause-review.json",
+        "citation-audit.json",
         "citation-review.json",
         "scores.json",
     ]
@@ -209,7 +210,7 @@ def test_two_runs_write_separate_files_and_the_records_are_untouched(world: dict
 
     assert run(world, [records]) == 0 and run(world, [records]) == 0
 
-    assert len(list(world["out"].iterdir())) == 6 and records.read_bytes() == before
+    assert len(list(world["out"].iterdir())) == 8 and records.read_bytes() == before
 
 
 # --- what is written ------------------------------------------------------------------------------------------
