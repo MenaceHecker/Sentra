@@ -754,8 +754,17 @@ def load_ledger(path: str | Path | None) -> dict[str, list[dict[str, Any]]]:
     if path is None:
         return {}
     try:
-        raw = Path(path).read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError):
+        data = Path(path).read_bytes()
+    except OSError:
+        raise LedgerFileError("the ledger file could not be read") from None
+    return parse_ledger(data)
+
+
+def parse_ledger(data: bytes) -> dict[str, list[dict[str, Any]]]:
+    """`load_ledger` for bytes already read, so a caller can hash exactly what was parsed."""
+    try:
+        raw = data.decode("utf-8")
+    except UnicodeDecodeError:
         raise LedgerFileError("the ledger file could not be read") from None
     grouped: dict[str, list[dict[str, Any]]] = {}
     ids: set[str] = set()
