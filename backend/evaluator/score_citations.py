@@ -144,6 +144,16 @@ def _headers(lines: list[str]) -> dict[str, str]:
     return out
 
 
+MAX_LINE_DIGITS = 9
+TOO_LARGE_LINE = 10**MAX_LINE_DIGITS  # past the end of any real document
+
+
+def _line_number(digits: str) -> int:
+    """A line number as matched in text. int() raises on thousands of digits, so long ones are capped."""
+    significant = digits.lstrip("0")
+    return TOO_LARGE_LINE if len(significant) > MAX_LINE_DIGITS else int(significant or "0")
+
+
 def parse_block(text: str, block_id: str) -> list[Block]:
     """The evidence blocks in one tool message (a runbook message holds one block per document section)."""
     lines = text.split("\n")
@@ -186,7 +196,10 @@ def parse_block(text: str, block_id: str) -> list[Block]:
                 if current:
                     blocks.append(current)
                 current = Block(f"{block_id}.{len(blocks)}", "runbook", line, title=_norm(m.group(1)))
-                current.start, current.end = int(m.group(2)), int(m.group(3))
+                start, end = _line_number(m.group(2)), _line_number(m.group(3))
+                # A capped end would put every cited line in range, so such a section has no line range at all.
+                if max(start, end) < TOO_LARGE_LINE:
+                    current.start, current.end = start, end
             elif current is not None:
                 current.text += "\n" + line
         if current:
@@ -262,6 +275,40 @@ class Unclassified:
     @property
     def ref_id(self) -> str:
         return "unclassified-" + hashlib.sha256((self.reason + self.sentence).encode()).hexdigest()[:10]
+
+
+def stamp_text(stamp: Stamp) -> str:
+    """A timestamp written out in full, so two different stamps never read the same in the audit ledger."""
+    h, m, sec = stamp.hms
+    out = f"{h:02d}:{m:02d}:{sec:02d}"
+    if stamp.frac:
+        out += "." + stamp.frac
+    if stamp.date:
+        out = f"{stamp.date}T{out}"
+    if stamp.tz is not None:
+        hours, minutes = divmod(abs(stamp.tz), 60)
+        out += f"{'+' if stamp.tz >= 0 else '-'}{hours:02d}:{minutes:02d}"
+    return out
+
+
+def ledger_fields(ref: Ref) -> dict[str, Any]:
+    """A reference's fields in the form the audit ledger stores (evaluator/score_audit.py). Only the shape
+    changes: nothing is added, guessed or resolved here."""
+    f = ref.fields
+    if ref.kind == "log":
+        stamp = f.get("stamp")
+        return {"timestamp": stamp_text(stamp) if isinstance(stamp, Stamp) else None, "message": f.get("message")}
+    if ref.kind == "metric":
+        window = f.get("window")
+        return {
+            "metric": f.get("metric"),
+            "window": list(window) if window else None,
+            "value": "; ".join(f.get("values") or []) or None,
+        }
+    if ref.kind == "deploy":
+        return {"sha": f.get("sha"), "version": f.get("version")}
+    lines = f.get("lines")
+    return {"title": f.get("title"), "lines": list(lines) if lines else None}
 
 
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
@@ -372,7 +419,7 @@ def runbook_references(
                 if len(title.split()) == 1:
                     continue  # "the runbook says lines 15-20": a verb, not a title
                 uncertain = True  # "runbook Notes on TLS L15-20": kept as a title, but a human should look
-            lines = (int(first), int(last or first)) if first else None
+            lines = (_line_number(first), _line_number(last or first)) if first else None
             found.append((m.start(), m.end(), {"title": title, "lines": lines, "quote": quote}))
     chosen: list[tuple[int, int, dict[str, Any]]] = []
     for item in sorted(found, key=lambda f: (f[0], -(f[1] - f[0]))):
@@ -386,8 +433,8 @@ def runbook_references(
             previous = [f for f in chosen if f[1] <= m.start()]
             title = previous[-1][2]["title"] if previous else None
             guessed = guessed or bool(previous)
-            first = int(m.group(1))
-            refs.append({"title": title, "lines": (first, int(m.group(2) or first)), "quote": None})
+            lines = (_line_number(m.group(1)), _line_number(m.group(2) or m.group(1)))
+            refs.append({"title": title, "lines": lines, "quote": None})
     for m in re.finditer(r"\brunbooks?\b", text, re.I):
         if chosen and not any(a <= m.start() < b for a, b in covered):
             guessed = True
@@ -507,7 +554,7 @@ def extract_references(text: str, blocks: list[Block], sentences: list[str]) -> 
                 flag(sentence, "line numbers are cited without naming a runbook")
                 found_here = True
             elif runbook_cue and not rb_refs and line_matches:
-                lines = [(int(m.group(1)), int(m.group(2) or m.group(1))) for m in line_matches]
+                lines = [(_line_number(m.group(1)), _line_number(m.group(2) or m.group(1))) for m in line_matches]
                 for rng in lines:
                     add(Ref("runbook", "runbook lines", sentence, {"title": None, "lines": rng}))
                 found_here = True
