@@ -14,7 +14,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 
 @pytest.fixture
-def client() -> Generator[TestClient, None, None]:
+def clean_store() -> None:
+    """For tests that drive the tick loop or the lifespan themselves. They must not also use `client`, whose own
+    loop may still be on its first tick and would then pick up a shortened interval and keep ticking."""
     # store is a module-level singleton, so wipe it before each test rather
     # than after: that way lifespan startup (seed + first tick) always runs
     # against a clean slate.
@@ -35,5 +37,8 @@ def client() -> Generator[TestClient, None, None]:
     store.last_ok_attempt = 0
     store.last_failed_attempt = 0
 
+
+@pytest.fixture
+def client(clean_store: None) -> Generator[TestClient, None, None]:
     with TestClient(app) as test_client:
         yield test_client
