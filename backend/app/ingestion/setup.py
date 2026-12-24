@@ -148,6 +148,7 @@ class SetupReceipt:
     deploys_per_service: int
     counts: tuple[ServiceCounts, ...]
     fixture_id: str = ""  # empty when no fixture was used, so the receipt keeps plain value types
+    # The fixture's version, or the generator's for a generated setup. Empty when the simulator reports none.
     fixture_version: str = ""
 
 
@@ -208,6 +209,9 @@ def _validate_receipt(
             raise ValueError("tick_interval_seconds is not a number equal to the request's")
         if response.get("fixture_id") is not None:
             raise ValueError("the simulator reports a fixture that was not requested")
+        generator = response.get("fixture_version")
+        if generator is not None and not (isinstance(generator, str) and generator):
+            raise ValueError("fixture_version is not a version string")
     else:
         if not _is_int(ticks) or ticks < 1:
             raise ValueError("baseline_ticks is missing or not a positive integer")
@@ -446,5 +450,5 @@ def prepare_evaluation_run(engine: Engine, client: SimSetupClientProtocol, reque
         deploys_per_service=request.deploys_per_service,
         counts=counts,
         fixture_id=request.fixture_id or "",
-        fixture_version=response["fixture_version"] if request.fixture_id is not None else "",
+        fixture_version=response.get("fixture_version") or "",
     )
