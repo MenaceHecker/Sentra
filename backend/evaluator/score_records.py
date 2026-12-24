@@ -26,7 +26,7 @@ from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "3"
+SCORER_VERSION = "4"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
@@ -139,6 +139,13 @@ def load_sweeps(paths: list[Path], manifest: dict[str, Any]) -> Loaded:
             loaded.attempts.append(attempt)
             if aid not in finished:
                 loaded.findings.append({"code": "attempt_incomplete", "attempt_id": aid, "file": number})
+            else:
+                inv = finished[aid].get("investigation")
+                _, status, note = retry_accounting(inv if isinstance(inv, dict) else None)
+                if status == "invalid":
+                    loaded.findings.append(
+                        {"code": "retry_provenance_invalid", "attempt_id": aid, "file": number, "problem": note}
+                    )
         plan = file_info.get("plan") or []
         have = {(a.scenario_id, a.repeat) for a in loaded.attempts if a.file_number == number}
         for item in plan:
@@ -500,6 +507,90 @@ def _has_cache_tokens(raw: Any) -> bool:
     return False
 
 
+RETRY_PROVENANCE_VERSION = 1
+# Schedulers whose retry classifications are understood, and whether they can ever retry. `fail_stop_loop` is
+# what Mode A runs. `scheduler_links` is the form a retrying scheduler must record; nothing emits it yet.
+RETRY_SCHEDULERS = {("fail_stop_loop", 1): False, ("scheduler_links", 1): True}
+# Client configurations shown not to repeat a request: provider, SDK and pinned version.
+NO_HIDDEN_RETRY_CLIENTS = {("anthropic", "anthropic", "2.23.0")}
+_RETRY_TARGET_OUTCOMES = ("api_error", "unusable")
+
+
+def retry_accounting(inv: dict[str, Any] | None) -> tuple[int | None, str, str]:
+    """(retries, status, note) for one investigation. Retries are a number only when every invocation's
+    provenance checks out; otherwise None, never zero. Status is `established`, `absent`, `incomplete`,
+    `unsupported`, `unknown` or `invalid`. The note is a fixed sentence with nothing from the record in it."""
+    block = (inv or {}).get("retry_provenance")
+    if block is None:
+        return None, "absent", "the record carries no retry provenance, so retries are not inferred"
+    if not isinstance(block, dict):
+        return None, "invalid", "the retry provenance is not an object"
+    version = block.get("version")
+    if type(version) is not int or version != RETRY_PROVENANCE_VERSION:
+        return None, "unsupported", "the retry provenance version is not supported"
+    if block.get("coverage") != "complete":
+        return None, "incomplete", "retry provenance does not cover every invocation"
+    calls = (inv or {}).get("model_calls")
+    if not isinstance(calls, list) or not calls or not all(isinstance(c, dict) for c in calls):
+        return None, "invalid", "coverage is claimed without a list of invocations"
+
+    earlier: dict[str, tuple[Any, Any]] = {}  # invocation id -> (counted, outcome)
+    schedulers: set[tuple[str, int]] = set()
+    retries, unestablished, failed = 0, None, False
+    last_number = 0
+    for call in calls:
+        prov = call.get("provenance")
+        if not isinstance(prov, dict):
+            return None, "invalid", "an invocation has no provenance"
+        number, counted, outcome = call.get("attempt_no"), call.get("counted"), call.get("outcome")
+        if type(number) is not int or number <= last_number or type(counted) is not bool:
+            return None, "invalid", "an invocation is out of order or does not say whether it was sent"
+        last_number = number
+        identity, retry = prov.get("invocation_id"), prov.get("retry")
+        if not isinstance(identity, str) or not HEX32.match(identity) or identity in earlier:
+            return None, "invalid", "an invocation identity is missing, malformed or repeated"
+        name, scheduler_version = prov.get("scheduler"), prov.get("scheduler_version")
+        if not isinstance(name, str) or type(scheduler_version) is not int:
+            return None, "invalid", "an invocation does not name its scheduler"
+        if (name, scheduler_version) not in RETRY_SCHEDULERS:
+            return None, "unsupported", "the scheduler is not one whose retry classification is understood"
+        schedulers.add((name, scheduler_version))
+        if not isinstance(retry, dict) or set(retry) != {"classification", "of"}:
+            return None, "invalid", "a retry classification is missing or malformed"
+        kind, target = retry["classification"], retry["of"]
+        if kind == "retry":
+            if not RETRY_SCHEDULERS[(name, scheduler_version)]:
+                return None, "invalid", "a scheduler that never retries recorded a retry"
+            if not counted:
+                return None, "invalid", "a call that was not sent is recorded as a retry"
+            found = earlier.get(target) if isinstance(target, str) else None
+            if found is None or found[0] is not True or found[1] not in _RETRY_TARGET_OUTCOMES:
+                return None, "invalid", "a retry does not link to an earlier sent failure of this investigation"
+            retries += 1
+        elif kind not in ("not_retry", "unknown") or target is not None:
+            return None, "invalid", "a retry classification is missing or malformed"
+        elif kind == "unknown":
+            unestablished = ("unknown", "a scheduler did not know whether a call was a retry")
+        if counted:
+            if failed and not RETRY_SCHEDULERS[(name, scheduler_version)]:
+                return None, "invalid", "a call was sent after a failure in a loop that stops at failures"
+            client = prov.get("client")
+            if not isinstance(client, dict):
+                unestablished = ("unsupported", "a sent call has no evidence of its client's retry setting")
+            else:
+                setting = (client.get("provider"), client.get("sdk"), client.get("sdk_version"))
+                supported = all(isinstance(v, str) for v in setting) and setting in NO_HIDDEN_RETRY_CLIENTS
+                if not supported or type(client.get("max_retries")) is not int or client["max_retries"] != 0:
+                    unestablished = ("unsupported", "a sent call's client is not shown to have retries off")
+        failed = failed or outcome in (*_RETRY_TARGET_OUTCOMES, "preflight_error")
+        earlier[identity] = (counted, outcome)
+    if len(schedulers) > 1:
+        return None, "invalid", "one investigation names more than one scheduler"
+    if unestablished:
+        return None, unestablished[0], unestablished[1]
+    return retries, "established", "every invocation is classified and every sent call had SDK retries off"
+
+
 def _usage(inv: dict[str, Any] | None) -> dict[str, Any]:
     calls = (inv or {}).get("model_calls")
     if not isinstance(calls, list):
@@ -552,8 +643,7 @@ def _usage(inv: dict[str, Any] | None) -> dict[str, Any]:
         "calls_without_usage": missing,
         "calls_with_lower_bound_usage": lower,
         "models": sorted(models),
-        "retries": None,
-        "retries_note": "the records do not say which call repeats which, so none is inferred",
+        **dict(zip(("retries", "retry_provenance", "retries_note"), retry_accounting(inv), strict=True)),
         "revisions": None,
         "tool_calls": len((inv or {}).get("tool_calls") or []),
         "limit_hit": any(isinstance(e, dict) and e.get("kind") in LIMIT_KINDS for e in errors)
