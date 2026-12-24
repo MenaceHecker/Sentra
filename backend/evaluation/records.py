@@ -12,6 +12,7 @@ model outputs never land in a tracked folder.
 import errno
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -19,6 +20,8 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 ENV_VAR = "SENTRA_RUN_RECORDS_DIR"
+# The form of a version declared at launch. Collection refuses anything else, and the scorer never verifies it.
+VERSION_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 class RecordError(Exception):
