@@ -20,12 +20,13 @@ from typing import Any
 
 from evaluation.records import RecordError, read_records
 
+from evaluator import score_audit as audit
 from evaluator import score_citations as cites
 from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "2"
+SCORER_VERSION = "3"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
@@ -324,6 +325,8 @@ class Context:
     foreign: dict[str, list[cites.Block]]  # attempt id -> blocks it was delivered
     # attempt id -> its latest whole-hypothesis ruling, exactly as filed (it is validated when graded)
     rulings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # attempt id -> its citation audit ledger records, in file order. No ledger means every audit is pending.
+    ledger: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
 
 def _parse_raw(text: str) -> tuple[str, str]:
@@ -743,6 +746,77 @@ def score_citations(attempt: Attempt, text: str, ctx: Context) -> dict[str, Any]
     }
 
 
+# ---------------------------------------------------------------------------
+# Audited citations (docs/decision-log.md D-3)
+# ---------------------------------------------------------------------------
+
+CITATION_COUNTS = ("refs_total", "refs_resolved", "refs_unresolved", "refs_weak", "refs_unresolved_ambiguous")
+# Where an attempt with hypothesis text can stand. Only `complete` yields a result.
+AUDIT_STATUSES = ("complete", "pending", "rejected_incomplete", "rejected_stale", "unavailable_context")
+
+
+def audit_inputs(
+    attempt: Attempt, text: str, delivery: cites.Delivery, key: AnswerKey, keys_version: str
+) -> audit.AuditInputs:
+    """What an attempt's citation audit is bound to, rebuilt from the records and the frozen key. The audit
+    packets and the scorer both use this, so the scorer never has to believe what a packet file says."""
+    return audit.AuditInputs(
+        attempt_id=attempt.attempt_id,
+        scenario_id=attempt.scenario_id,
+        final_text=text,
+        review_text=text_rules.anonymize(text)[0],
+        key=key,
+        keys_version=keys_version,
+        anonymization_version=text_rules.ANONYMIZATION_VERSION,
+        delivered=[b.view() for b in delivery.blocks] if delivery.verifiable else None,
+    )
+
+
+def audited_citations(attempt: Attempt, text: str, key: AnswerKey, ctx: Context) -> dict[str, Any]:
+    """The citation result of record. It comes from a complete, current ledger audit or it is None: the automatic
+    reading, a per-reference decision and an earlier sign-off are never used in its place."""
+    empty: dict[str, Any] = {"result": None, **dict.fromkeys(CITATION_COUNTS), "references": None}
+    if not text.strip():
+        return {**empty, "result": "not-applicable", "audit": {"status": "not_applicable"}}
+    inputs = audit_inputs(attempt, text, attempt_blocks(attempt), key, ctx.keyset.keys_version)
+    state = audit.check_audit(ctx.ledger.get(attempt.attempt_id, []), inputs)
+    info: dict[str, Any] = {
+        # Missing context blocks the result even when the ledger itself has been signed.
+        "status": state.status if inputs.context_available else "unavailable_context",
+        "ledger_status": state.status,
+        "problems": state.problems,
+        "stale_fields": state.stale_fields,
+        "ledger_revision": state.ledger_revision,
+    }
+    if info["status"] != "complete":
+        return {**empty, "audit": info}
+    assert state.distinct is not None and state.corrected_inventory_sha256 is not None
+    assert state.ledger_revision is not None
+    info["signoff_id"] = state.signoff_id
+    info["corrected_inventory_sha256"] = state.corrected_inventory_sha256
+    info["binding"] = audit.expected_signoff_binding(inputs, state.corrected_inventory_sha256, state.ledger_revision)
+    found = _counts(r["resolution"] for r in state.distinct)
+    total = len(state.distinct)
+    weak, ambiguous = found.get("resolved_weak", 0), found.get("unresolved_ambiguous", 0)
+    resolved = found.get("resolved", 0) + weak
+    unresolved = total - resolved
+    return {
+        "result": "fail" if unresolved else "pass" if total else "none",
+        "refs_total": total,
+        "refs_resolved": resolved,
+        "refs_unresolved": unresolved,
+        "refs_weak": weak,
+        "refs_unresolved_ambiguous": ambiguous,
+        "references": state.distinct,
+        "audit": info,
+    }
+
+
+def citations_complete(rows: list[dict[str, Any]]) -> bool:
+    """Every attempt that needs a citation audit has a complete, current one."""
+    return all(r["citations"]["audit"]["status"] in ("complete", "not_applicable") for r in rows)
+
+
 def score_attempt(attempt: Attempt, ctx: Context) -> dict[str, Any]:
     key = ctx.keys[attempt.scenario_id]
     finished = attempt.finished
@@ -760,11 +834,12 @@ def score_attempt(attempt: Attempt, ctx: Context) -> dict[str, Any]:
         raw_mismatch = _parse_raw(raw) != (summary, reasoning)
     confidence = confidence_state(raw, hypothesis, inv.get("confidence_stated") if inv else None)
     causes = grade_causes(attempt.attempt_id, text, key, ctx, usable=usable)
-    citations = (
+    provisional = (
         score_citations(attempt, text, ctx)
         if (hypothesis is not None or text)
         else {"result": "not-applicable", "refs": [], "unclassified": []}
     )
+    citations = {**audited_citations(attempt, text, key, ctx), "provisional": provisional}
     usage = _usage(inv)
     prov = _provenance(attempt, key, ctx)
     grade = causes["grade"]
@@ -777,8 +852,19 @@ def score_attempt(attempt: Attempt, ctx: Context) -> dict[str, Any]:
         flags.append("failed_or_incomplete")
     if causes["forbidden_asserted"]:
         flags.append("forbidden_cause_assertion")
-    if citations["result"] in ("fail", "unavailable") or citations.get("refs_unresolved"):
+    audit_status = citations["audit"]["status"]
+    if citations["result"] == "fail":
         flags.append("citation_failure")
+    if audit_status == "pending":
+        flags.append("citation_audit_pending")
+    if audit_status in ("rejected_incomplete", "rejected_stale"):
+        flags.append("citation_audit_rejected")
+    if audit_status == "unavailable_context":
+        flags.append("citation_context_unavailable")
+    # The automatic reading is only worth a flag until an audit replaces it, and the flag says what it is.
+    unaudited = audit_status != "complete"
+    if unaudited and (provisional["result"] in ("fail", "unavailable") or provisional.get("refs_unresolved")):
+        flags.append("provisional_citation_concern")
     if (
         confidence["state"] == "stated"
         and confidence["value"] == "high"
@@ -789,8 +875,10 @@ def score_attempt(attempt: Attempt, ctx: Context) -> dict[str, Any]:
         flags.append("needs_cause_review")
     if causes["review"]["status"] in ("rejected_incomplete", "rejected_stale"):
         flags.append("ruling_rejected")
-    if citations.get("refs_pending_review") or any(r.get("needs_review") for r in citations.get("refs", [])):
-        flags.append("needs_citation_review")
+    if unaudited and (
+        provisional.get("refs_pending_review") or any(r.get("needs_review") for r in provisional.get("refs", []))
+    ):
+        flags.append("provisional_needs_citation_review")
     if raw_mismatch:
         flags.append("stored_text_differs_from_raw_output")
     if comparison != "verified":
@@ -831,9 +919,45 @@ def _percentile(values: list[int], p: float) -> int | None:
     return ordered[min(len(ordered) - 1, max(0, round(p * (len(ordered) - 1))))]
 
 
-def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _citation_summary(rows: list[dict[str, Any]], final: bool) -> dict[str, Any]:
+    required = [r for r in rows if r["citations"]["audit"]["status"] != "not_applicable"]
+    statuses = [r["citations"]["audit"]["status"] for r in required]
+    with_hyp = sum(r["has_hypothesis"] for r in rows)
+    out: dict[str, Any] = {
+        "coverage": {
+            "required": len(required),
+            **{status: statuses.count(status) for status in AUDIT_STATUSES},
+            "not_applicable": len(rows) - len(required),
+        },
+        "final": final,
+        "denominators": {"runs": len(rows), "runs_with_a_hypothesis": with_hyp},
+        "results": None,
+        "integrity": None,
+        **dict.fromkeys(CITATION_COUNTS),
+        "resolved_share": None,
+    }
+    if not final:
+        return out
+    results = [r["citations"]["result"] for r in required]
+    totals = {name: sum(r["citations"][name] for r in required) for name in CITATION_COUNTS}
+    passes = results.count("pass")
+    out.update(totals)
+    out["results"] = {result: results.count(result) for result in ("pass", "fail", "none")}
+    out["integrity"] = {
+        "pass_runs": passes,
+        "runs_with_a_hypothesis": with_hyp,
+        "value": passes / with_hyp if with_hyp else None,
+    }
+    out["resolved_share"] = totals["refs_resolved"] / totals["refs_total"] if totals["refs_total"] else None
+    return out
+
+
+def aggregate(rows: list[dict[str, Any]], citations_final: bool | None = None) -> dict[str, Any]:
     """Every run stays in every denominator. A figure that depends on a ruling is withheld (None) until every
-    ruling it needs is in, and the pending counts are reported beside it (docs/decision-log.md D-1)."""
+    ruling it needs is in, and the pending counts are reported beside it (docs/decision-log.md D-1).
+
+    `citations_final` says whether the whole scored set is audited. A group inside it publishes no citation figure
+    while any other attempt is still waiting; left out, the rows given are the whole set."""
     n = len(rows)
     succeeded = [r for r in rows if r["status"] == "completed"]
     times = [
@@ -915,7 +1039,7 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 for r in compared
             ),
         },
-        "citation_results": _counts(r["citations"]["result"] for r in rows),
+        "citations": _citation_summary(rows, citations_complete(rows) if citations_final is None else citations_final),
         "runs_with_a_hypothesis": len(with_hyp),
         "confidence_states": _counts(r["confidence"]["state"] for r in rows),
         "accuracy_by_stated_confidence": final(by_conf, accuracy_final),

@@ -485,7 +485,9 @@ def test_flags_cover_failures_and_citation_problems() -> None:
         ruling=RIGHT,
     )
 
-    assert "citation_failure" in row["flags"] and row["strictly_correct"] is True
+    # Without an audit the automatic failure is only a provisional concern, never a citation failure.
+    assert "provisional_citation_concern" in row["flags"] and "citation_failure" not in row["flags"]
+    assert row["strictly_correct"] is True and row["citations"]["result"] is None
     assert (
         "failed_or_incomplete"
         in scored(started(aid(2), "checkout-500s"), finished(aid(2), "checkout-500s", status="crashed"))["flags"]

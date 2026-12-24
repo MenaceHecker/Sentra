@@ -278,8 +278,9 @@ def _citation_packets(rows: list[dict[str, Any]], by_id: dict[str, sr.Attempt]) 
     packets = []
     for row in rows:
         blocks = sr.attempt_blocks(by_id[row["attempt_id"]]).blocks
-        wanted = [(r, False) for r in row["citations"].get("refs", []) if r.get("needs_review")] + [
-            (u, True) for u in row["citations"].get("unclassified", []) if u["status"] == "pending"
+        reading = row["citations"]["provisional"]
+        wanted = [(r, False) for r in reading.get("refs", []) if r.get("needs_review")] + [
+            (u, True) for u in reading.get("unclassified", []) if u["status"] == "pending"
         ]
         for ref, unclassified in wanted:
             kind = None if unclassified else ref["kind"]
@@ -343,17 +344,8 @@ def _audit_item(attempt: sr.Attempt, key: Any, keyset: Any) -> dict[str, Any] | 
         return None
     review_text, replaced = text_rules.anonymize(text)
     delivery = sr.attempt_blocks(attempt)
-    delivered = [b.view() for b in delivery.blocks] if delivery.verifiable else None
-    basis = audit.AuditInputs(
-        attempt_id=attempt.attempt_id,
-        scenario_id=attempt.scenario_id,
-        final_text=text,
-        review_text=review_text,
-        key=key,
-        keys_version=keyset.keys_version,
-        anonymization_version=text_rules.ANONYMIZATION_VERSION,
-        delivered=delivered,
-    ).basis()
+    inputs = sr.audit_inputs(attempt, text, delivery, key, keyset.keys_version)
+    delivered, basis = inputs.delivered, inputs.basis()
     shown_blocks = (
         None
         if delivered is None
@@ -464,6 +456,21 @@ def _audit_packets(attempts: list[sr.Attempt], keys: dict[str, Any], keyset: Any
     return sorted((i for i in items if i is not None), key=lambda i: i["attempt_id"])
 
 
+def _load_audit_ledger(raw: str | None) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """The ledger grouped by attempt, and the hash of its bytes. The file is read once, so the hash is always of
+    the snapshot that was parsed, whatever happens to the path meanwhile."""
+    if raw is None:
+        return {}, {"provided": False}
+    path = _outside_repo(raw, want="file", what="the audit ledger")
+    data = path.read_bytes()
+    try:
+        grouped = audit.parse_ledger(data)
+    except audit.LedgerFileError as exc:
+        raise sr.ScoreError(str(exc)) from None
+    records = sum(len(r) for r in grouped.values())
+    return grouped, {"provided": True, "sha256": sr.digest(data), "bytes": len(data), "records": records}
+
+
 def run(args: argparse.Namespace) -> int:
     manifest = load_manifest()
     # 1. The requested scenarios, from the manifest alone.
@@ -494,13 +501,24 @@ def run(args: argparse.Namespace) -> int:
     except RecursionError:
         raise sr.ScoreError("the rulings file is nested too deeply") from None
     prices = _load_prices(args.prices)
+    ledger, ledger_file = _load_audit_ledger(args.audit_ledger)
     # 3. Only now the frozen keys.
     keyset = load_answer_keys(args.evaluator_dir, require_frozen=True)
     keys = {k.scenario_id: k for k in keyset.keys}
     by_id = {a.attempt_id: a for a in attempts}
     foreign = {a.attempt_id: sr.attempt_blocks(a).blocks for a in attempts}
-    ctx = sr.Context(keys=keys, keyset=keyset, decisions=decisions, prices=prices, foreign=foreign, rulings=rulings)
+    ctx = sr.Context(
+        keys=keys,
+        keyset=keyset,
+        decisions=decisions,
+        prices=prices,
+        foreign=foreign,
+        rulings=rulings,
+        ledger=ledger,
+    )
     rows = [sr.score_attempt(a, ctx) for a in attempts]
+    # Decided once for the whole scored set, so no scenario publishes a figure while another is unaudited.
+    citations_final = sr.citations_complete(rows)
 
     by_scenario: dict[str, Any] = {}
     for scenario in dict.fromkeys(r["scenario_id"] for r in rows):
@@ -508,7 +526,7 @@ def run(args: argparse.Namespace) -> int:
         grades = {r["accuracy"]["grade"] for r in mine if r["status"] == "completed"}
         # Repeats cannot be said to agree while any of them is still waiting for a ruling.
         agree = None if "needs-review" in grades else (len(grades) <= 1 if grades else None)
-        by_scenario[scenario] = {**sr.aggregate(mine), "completed_repeats_agree_on_grade": agree}
+        by_scenario[scenario] = {**sr.aggregate(mine, citations_final), "completed_repeats_agree_on_grade": agree}
     blockers = []
     if any(r["provenance"]["fixture_version_check"] != "match" for r in rows):
         blockers.append(
@@ -555,7 +573,15 @@ def run(args: argparse.Namespace) -> int:
             **prices,
             "formula": "(prompt_tokens * input + completion_tokens * output) / 1,000,000 per counted call",
         },
-        "summary": {"overall": sr.aggregate(rows), "by_scenario": by_scenario},
+        "citation_audit": {
+            "result_of_record": "complete, current ledger audits only; `provisional` readings are not results",
+            "protocol_version": audit.AUDIT_PROTOCOL_VERSION,
+            "method_version": audit.AUDIT_METHOD_VERSION,
+            "anonymization_version": text_rules.ANONYMIZATION_VERSION,
+            "ledger": ledger_file,
+            "attempts_in_ledger_not_scored": len(set(ledger) - set(by_id)),
+        },
+        "summary": {"overall": sr.aggregate(rows, citations_final), "by_scenario": by_scenario},
         "attempts": rows,
     }
     run_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:8]}"
@@ -580,6 +606,7 @@ def run(args: argparse.Namespace) -> int:
             {
                 "scorer_version": sr.SCORER_VERSION,
                 "anonymization_version": text_rules.ANONYMIZATION_VERSION,
+                "status": "provisional: these per-reference decisions never complete a citation audit",
                 "packets": packets,
             },
         ),
@@ -602,7 +629,12 @@ def run(args: argparse.Namespace) -> int:
         f"scored {len(rows)} attempt(s); {flagged} flagged for written review; "
         f"{len(cause)} hypothesis review packet(s); {overall['pending_for_accuracy']} pending for accuracy, "
         f"{overall['pending_for_false_cause']} pending for false-cause; {rejected} ruling(s) rejected; "
-        f"{len(packets)} citation packet(s); {len(audit_items)} citation audit packet(s)"
+        f"{len(packets)} provisional citation packet(s); {len(audit_items)} citation audit packet(s)"
+    )
+    coverage = scores["summary"]["overall"]["citations"]["coverage"]
+    print(
+        f"citation audit: {coverage['complete']} of {coverage['required']} complete; "
+        f"aggregate citation figures {'final' if citations_final else 'withheld'}"
     )
     for name in written:
         print(f"wrote {name}")
@@ -1006,6 +1038,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--decisions", default=None)
     r.add_argument("--rulings", default=None)
     r.add_argument("--prices", default=None)
+    r.add_argument("--audit-ledger", default=None)
     w = sub.add_parser("rule")
     w.add_argument("--rulings", required=True)
     w.add_argument("--packets", required=True)
