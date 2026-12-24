@@ -839,7 +839,7 @@ def test_lone_surrogates_anywhere_in_a_packets_file_are_refused_cleanly(
         return raw.replace('"sha": "a1b2c3d4"', '"sha": "a1b2c3\\ud800"', 1)
 
     def in_key(raw: str) -> str:
-        return raw.replace('"collapsed_duplicate_references"', '"collapsed\\ud800"', 1)
+        return raw.replace('"distinct_reference_count"', '"distinct\\ud800"', 1)
 
     def in_header(raw: str) -> str:
         return raw.replace('"audit_protocol_version": "1"', '"audit_protocol_version": "\\ud800"', 1)
@@ -1148,7 +1148,7 @@ def test_two_readings_of_one_canonical_reference_are_both_kept_for_the_auditor(w
         [],
     )
     assert item["review_text"][conflict["span"][0] : conflict["span"][1]] == "Version 1.2.3-rc1 was rolled back."
-    assert item["collapsed_duplicate_references"] == 0
+    assert item["occurrence_count"] == len(item["provisional_inventory"])
 
 
 @pytest.mark.parametrize(
