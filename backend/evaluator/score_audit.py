@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from evaluator.schemas import AnswerKey
-from evaluator.score_review import HEX32, key_content_sha256
+from evaluator.score_review import HEX32, key_content_sha256, unsafe_text
 
 AUDIT_PROTOCOL_VERSION = "1"
 AUDIT_METHOD_VERSION = "1"
@@ -150,28 +150,121 @@ class AuditInputs:
     def context_available(self) -> bool:
         return self.delivered is not None
 
+    def basis(self) -> AuditBasis:
+        return _basis_of(self)
 
-def expected_input_binding(inputs: AuditInputs) -> dict[str, Any]:
+
+@dataclass(frozen=True)
+class AuditBasis:
+    """What an audit is bound to, reduced to hashes, versions and sizes. It carries no key content, no text and
+    no evidence, so it can travel inside a review packet and still be enough for the audit tool to validate a
+    correction or a sign-off. `delivered_kinds` maps each delivered block id to its kind, or is None when the
+    context was not captured."""
+
+    attempt_id: str
+    scenario_id: str
+    final_text_sha256: str
+    review_text_sha256: str
+    review_text_len: int
+    delivered_context_sha256: str
+    delivered_kinds: dict[str, str] | None
+    anonymization_version: str
+    key_content_sha256: str
+    key_version: Any
+    keys_version: Any
+    rubric_version: Any
+    # A hash of the evidence as the reviewer is shown it (anonymized), made the same way as the raw-context hash.
+    # It is not part of any ledger binding; it only lets the audit tool notice a packet whose displayed evidence
+    # was changed after it was written. None until the packet builder fills it in.
+    displayed_context_sha256: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "scenario_id": self.scenario_id,
+            "final_text_sha256": self.final_text_sha256,
+            "review_text_sha256": self.review_text_sha256,
+            "review_text_len": self.review_text_len,
+            "delivered_context_sha256": self.delivered_context_sha256,
+            "delivered_kinds": self.delivered_kinds,
+            "anonymization_version": self.anonymization_version,
+            "key_content_sha256": self.key_content_sha256,
+            "key_version": self.key_version,
+            "keys_version": self.keys_version,
+            "rubric_version": self.rubric_version,
+            "displayed_context_sha256": self.displayed_context_sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Any) -> AuditBasis:
+        """Strict: a basis read back from a packet file is not trusted to be well formed."""
+        names = ("attempt_id", "scenario_id", "final_text_sha256", "review_text_sha256", "review_text_len")
+        names += ("delivered_context_sha256", "delivered_kinds", "anonymization_version", "key_content_sha256")
+        names += ("key_version", "keys_version", "rubric_version", "displayed_context_sha256")
+        if not isinstance(value, dict) or set(value) != set(names):
+            raise ValueError("the audit basis has an unexpected shape")
+        kinds = value["delivered_kinds"]
+        ok = isinstance(value["attempt_id"], str) and HEX32.match(value["attempt_id"]) is not None
+        ok = ok and all(isinstance(value[k], str) and value[k] for k in ("scenario_id", "anonymization_version"))
+        ok = ok and all(isinstance(value[k], str) and _HEX64.match(value[k]) for k in names if k.endswith("_sha256"))
+        ok = ok and isinstance(value["review_text_len"], int) and not isinstance(value["review_text_len"], bool)
+        ok = ok and value["review_text_len"] >= 0
+        ok = ok and (kinds is None or (isinstance(kinds, dict) and all(isinstance(k, str) for k in kinds)))
+        ok = ok and (kinds is None or all(isinstance(v, str) for v in kinds.values()))
+        for name in ("key_version", "keys_version", "rubric_version"):
+            v = value[name]
+            ok = ok and not isinstance(v, bool) and ((isinstance(v, int) and v >= 1) or (isinstance(v, str) and v))
+        if not ok:
+            raise ValueError("the audit basis has an unexpected value")
+        return cls(**{k: value[k] for k in names})
+
+
+def _basis_of(inputs: AuditInputs) -> AuditBasis:
+    return AuditBasis(
+        attempt_id=inputs.attempt_id,
+        scenario_id=inputs.scenario_id,
+        final_text_sha256=_sha256_text(inputs.final_text),
+        review_text_sha256=_sha256_text(inputs.review_text),
+        review_text_len=len(inputs.review_text),
+        delivered_context_sha256=delivered_context_sha256(inputs.delivered),
+        delivered_kinds=None if inputs.delivered is None else {b["block_id"]: b["kind"] for b in inputs.delivered},
+        anonymization_version=inputs.anonymization_version,
+        key_content_sha256=key_content_sha256(inputs.key),
+        key_version=inputs.key.key_version,
+        keys_version=inputs.keys_version,
+        rubric_version=inputs.key.rubric_version,
+    )
+
+
+def _as_basis(source: AuditInputs | AuditBasis) -> AuditBasis:
+    return source if isinstance(source, AuditBasis) else _basis_of(source)
+
+
+def expected_input_binding(source: AuditInputs | AuditBasis) -> dict[str, Any]:
     """What an extraction or a correction for exactly these inputs must be bound to."""
+    basis = _as_basis(source)
     return {
-        "attempt_id": inputs.attempt_id,
-        "scenario_id": inputs.scenario_id,
-        "final_text_sha256": _sha256_text(inputs.final_text),
-        "review_text_sha256": _sha256_text(inputs.review_text),
-        "delivered_context_sha256": delivered_context_sha256(inputs.delivered),
-        "anonymization_version": inputs.anonymization_version,
+        "attempt_id": basis.attempt_id,
+        "scenario_id": basis.scenario_id,
+        "final_text_sha256": basis.final_text_sha256,
+        "review_text_sha256": basis.review_text_sha256,
+        "delivered_context_sha256": basis.delivered_context_sha256,
+        "anonymization_version": basis.anonymization_version,
         "protocol_version": AUDIT_PROTOCOL_VERSION,
     }
 
 
-def expected_signoff_binding(inputs: AuditInputs, inventory_sha256: str, ledger_revision: int) -> dict[str, Any]:
+def expected_signoff_binding(
+    source: AuditInputs | AuditBasis, inventory_sha256: str, ledger_revision: int
+) -> dict[str, Any]:
     """What a sign-off made on this exact ledger state, for these exact inputs and this exact key, must carry."""
+    basis = _as_basis(source)
     return {
-        **expected_input_binding(inputs),
-        "key_content_sha256": key_content_sha256(inputs.key),
-        "key_version": inputs.key.key_version,
-        "keys_version": inputs.keys_version,
-        "rubric_version": inputs.key.rubric_version,
+        **expected_input_binding(basis),
+        "key_content_sha256": basis.key_content_sha256,
+        "key_version": basis.key_version,
+        "keys_version": basis.keys_version,
+        "rubric_version": basis.rubric_version,
         "corrected_inventory_sha256": inventory_sha256,
         "ledger_revision": ledger_revision,
     }
@@ -258,6 +351,14 @@ def canonical_fields(kind: str, fields: Any) -> dict[str, Any]:
     if all(v is None for v in out.values()):
         raise _Bad("fields_empty")
     return out
+
+
+def try_canonical_fields(kind: str, fields: Any) -> dict[str, Any] | None:
+    """`canonical_fields`, or None when the fields do not fit the ledger's format."""
+    try:
+        return canonical_fields(kind, fields)
+    except _Bad:
+        return None
 
 
 def reference_id(kind: str, canonical: dict[str, Any]) -> str:
@@ -361,12 +462,12 @@ def _arity_ok(want: Any, have: int) -> bool:
 
 
 def _apply(
-    extraction: dict[str, Any], corrections: list[dict[str, Any]], inputs: AuditInputs
+    extraction: dict[str, Any], corrections: list[dict[str, Any]], inputs: AuditBasis
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """The inventory after every correction, applied in order. Any correction that cannot be applied makes the
     whole inventory unusable: a half-applied ledger is never offered as a result."""
-    delivered = None if inputs.delivered is None else {b["block_id"]: b["kind"] for b in inputs.delivered}
-    text_len = len(inputs.review_text)
+    delivered = inputs.delivered_kinds
+    text_len = inputs.review_text_len
     live: dict[str, dict[str, Any]] = {}
     try:
         for spec in extraction["occurrences"]:
@@ -563,12 +664,13 @@ def _classify(records: list[Any]) -> tuple[list[dict], list[dict], list[dict], l
     return extractions, corrections, latest, problems
 
 
-def check_audit(records: list[Any], inputs: AuditInputs) -> AuditState:
+def check_audit(records: list[Any], source: AuditInputs | AuditBasis) -> AuditState:
     """The audit state of one attempt, from its ledger records and the exact inputs it is judged against.
 
     The order is fixed: shape first, then whether the records still match the inputs, then whether the
     corrections can be applied, then the sign-off. A rejected record is never worked around: no earlier
     sign-off, per-reference decision or automatic reading takes its place."""
+    inputs = _as_basis(source)
     if not records:
         return AuditState("pending", ["no_records"])
     extractions, corrections, signoffs, problems = _classify(records)
@@ -628,13 +730,14 @@ def check_audit(records: list[Any], inputs: AuditInputs) -> AuditState:
     return state
 
 
-def signoff_binding(records: list[Any], inputs: AuditInputs) -> dict[str, Any] | None:
+def signoff_binding(records: list[Any], source: AuditInputs | AuditBasis) -> dict[str, Any] | None:
     """The binding a sign-off made now must carry, or None while the ledger cannot be worked out (nothing
     recorded yet, or something rejected). This is how the audit tool and the tests build a sign-off."""
-    state = check_audit([r for r in records if not (isinstance(r, dict) and r.get("record_type") == "signoff")], inputs)
+    basis = _as_basis(source)
+    state = check_audit([r for r in records if not (isinstance(r, dict) and r.get("record_type") == "signoff")], basis)
     if state.working_inventory is None or state.corrected_inventory_sha256 is None or state.ledger_revision is None:
         return None
-    return expected_signoff_binding(inputs, state.corrected_inventory_sha256, state.ledger_revision)
+    return expected_signoff_binding(basis, state.corrected_inventory_sha256, state.ledger_revision)
 
 
 # ---------------------------------------------------------------------------
@@ -642,12 +745,14 @@ def signoff_binding(records: list[Any], inputs: AuditInputs) -> dict[str, Any] |
 # ---------------------------------------------------------------------------
 
 
-def load_ledger(path: str | Path) -> dict[str, list[dict[str, Any]]]:
+def load_ledger(path: str | Path | None) -> dict[str, list[dict[str, Any]]]:
     """Read an append-only ledger, grouped by attempt in the order records were written.
 
     Only what has to be true for the file to mean anything is checked here: every line is an object with a
     record id, a strictly increasing sequence number, an attempt id and a known type. A record that is merely
-    incomplete is kept and rejected when its attempt is audited."""
+    incomplete is kept and rejected when its attempt is audited. No path means no ledger yet."""
+    if path is None:
+        return {}
     try:
         raw = Path(path).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
@@ -660,8 +765,10 @@ def load_ledger(path: str | Path) -> dict[str, list[dict[str, Any]]]:
             continue
         try:
             rec = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise LedgerFileError("the ledger file has a line that is not JSON") from None
+        if unsafe_text(rec):
+            raise LedgerFileError("the ledger file has a line with text that cannot be used")
         if not isinstance(rec, dict):
             raise LedgerFileError("the ledger file has a line that is not an object")
         rid, seq, attempt = rec.get("record_id"), rec.get("seq"), rec.get("attempt_id")

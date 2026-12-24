@@ -244,6 +244,31 @@ def readings_from_ruling(ruling: dict[str, Any], labelled: list[tuple[str, str]]
     }
 
 
+MAX_NESTING = 64
+
+
+def unsafe_text(value: Any) -> bool:
+    """True when a parsed JSON value cannot be safely hashed or written: a string that does not encode as UTF-8
+    (a lone surrogate, which a JSON escape or an undecodable command line argument can produce) or nesting deep
+    enough to threaten the recursion limit. Iterative, so a hostile value cannot defeat the check itself."""
+    pending: list[tuple[Any, int]] = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        if depth > MAX_NESTING:
+            return True
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(item, dict):
+            pending.extend((k, depth + 1) for k in item)
+            pending.extend((v, depth + 1) for v in item.values())
+        elif isinstance(item, list):
+            pending.extend((v, depth + 1) for v in item)
+    return False
+
+
 def load_rulings(path: Path | None) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     """The latest ruling for each attempt, and every ruling in file order. Append-only on disk.
 
@@ -261,10 +286,11 @@ def load_rulings(path: Path | None) -> tuple[dict[str, dict[str, Any]], list[dic
         item: Any = None
         try:
             item = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             pass
         ok = (
             isinstance(item, dict)
+            and not unsafe_text(item)
             and isinstance(item.get("attempt_id"), str)
             and HEX32.match(item["attempt_id"])
             and isinstance(item.get("ruling_id"), str)
