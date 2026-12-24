@@ -80,10 +80,15 @@ class RecordWriter:
 
 
 def read_records(path: Path) -> list[dict[str, Any]]:
-    """Every record of a sweep file. Only an incomplete last record (a crash mid-write: no newline, or cut
-    inside a character or the JSON) is skipped. Anything wrong before the last line is corruption and raises,
-    so a lost failure is never silent."""
-    chunks = path.read_bytes().split(b"\n")
+    """Every record of a sweep file, as `parse_records` reads its bytes."""
+    return parse_records(path.read_bytes())
+
+
+def parse_records(data: bytes) -> list[dict[str, Any]]:
+    """Every record in the bytes of a sweep file, so a caller can hash exactly what was parsed. Only an
+    incomplete last record (a crash mid-write: no newline, or cut inside a character or the JSON) is skipped.
+    Anything wrong before the last line is corruption and raises, so a lost failure is never silent."""
+    chunks = data.split(b"\n")
     last = len(chunks) - 1
     records: list[dict[str, Any]] = []
     for number, chunk in enumerate(chunks):

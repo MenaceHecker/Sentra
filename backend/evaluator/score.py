@@ -41,6 +41,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -302,22 +303,107 @@ def _citation_packets(rows: list[dict[str, Any]], by_id: dict[str, sr.Attempt]) 
     return packets
 
 
-def _sentence_spans(text: str, review_text: str) -> dict[str, tuple[int, int]]:
+def _sentence_spans(sentences: list[str], review_text: str) -> list[tuple[int, int]]:
     """Where each sentence of the original text sits in the anonymized review text, as half open code point
-    spans. A sentence that cannot be found there (an anonymizing replacement can straddle a line break) is given
-    the whole review text rather than a guess, which is wider but never wrong."""
-    spans: dict[str, tuple[int, int]] = {}
+    spans, one per sentence in order so that a repeated sentence keeps its own place. A sentence that cannot be
+    found there (an anonymizing replacement can straddle a line break) is given the whole review text rather than
+    a guess, which is wider but never wrong."""
+    spans: list[tuple[int, int]] = []
     cursor = 0
-    for sentence in text_rules.split_sentences(text):
+    for sentence in sentences:
         anonymized = text_rules.anonymize(sentence)[0]
         at = review_text.find(anonymized, cursor)
         if at < 0:
             at = review_text.find(anonymized)
-        span = (at, at + len(anonymized)) if at >= 0 else (0, len(review_text))
-        spans.setdefault(sentence, span)
+        spans.append((at, at + len(anonymized)) if at >= 0 else (0, len(review_text)))
         if at >= 0:
-            cursor = span[1]
+            cursor = at + len(anonymized)
     return spans
+
+
+def _mention_spans(ref: cites.Ref, shown: dict[str, Any], sentence: str) -> list[tuple[int, int]]:
+    """Where one sentence names a reference more than once, the span of each mention, found by the token that
+    identifies it. Empty when it is named at most once, and the sentence itself is then the occurrence. This only
+    lists places for the auditor; it changes no reference and no count."""
+
+    def matches(pattern: str, text: str = sentence) -> list[tuple[int, int]]:
+        return [m.span() for m in re.finditer(pattern, text, re.IGNORECASE)]
+
+    def words(value: str) -> str:
+        return r"(?<!\w)" + r"\s+".join(re.escape(w) for w in value.split()) + r"(?!\w)"
+
+    candidates: list[list[tuple[int, int]]] = []
+    if ref.kind == "log":
+        stamp = ref.fields.get("stamp")
+        # With a message, the quote is what tells one entry from another; a timestamp alone can be shared.
+        if stamp is not None and not shown.get("message"):
+            candidates.append([span for found, span in cites.find_stamps(sentence) if found == stamp])
+        if shown.get("message"):
+            candidates.append(
+                [
+                    m.span()
+                    for m in cites.QUOTED.finditer(sentence)
+                    if " ".join((m.group(1) or m.group(2)).casefold().split()) == shown["message"].casefold()
+                ]
+            )
+    elif ref.kind == "deploy":
+        for token in (shown.get("sha"), shown.get("version")):
+            if token:
+                candidates.append(matches(r"(?<![\w.])v?" + re.escape(token) + r"(?![\w-]|\.\d)"))
+    elif ref.kind == "metric":
+        # A name inside a quoted message is part of the message, not a mention of the metric.
+        unquoted = cites.QUOTED.sub(lambda m: " " * len(m.group(0)), sentence)
+        candidates.append(matches(words(shown["metric"]), unquoted))
+    elif shown.get("title"):
+        candidates.append(matches(words(shown["title"])))
+    else:
+        lines = ref.fields.get("lines")
+        candidates.append(
+            [
+                m.span()
+                for m in cites.LINES.finditer(sentence)
+                if lines and (int(m.group(1)[:9]), int((m.group(2) or m.group(1))[:9])) == tuple(lines)
+            ]
+        )
+    found = next((spans for spans in candidates if len(spans) > 1), [])
+    # A timestamp match can take the space after it; a span covers the mention only.
+    return [(a, a + len(sentence[a:b].rstrip())) for a, b in found]
+
+
+def _shared_mentions(
+    refs: list[tuple[int, cites.Ref]], spans: list[tuple[int, int]], review_text: str
+) -> set[tuple[int, str]]:
+    """(sentence number, identity) of each reference whose mentions overlap those of a different reference in the
+    same sentence. A shared token cannot be given to either, so both keep the sentence as their occurrence."""
+    claimed: dict[int, list[tuple[str, list[tuple[int, int]]]]] = {}
+    for number, ref in refs:
+        shown = {k: _anonymized(v) for k, v in cites.ledger_fields(ref).items()}
+        canonical = audit.try_canonical_fields(ref.kind, shown)
+        if canonical is not None:
+            start, end = spans[number]
+            mentions = _mention_spans(ref, shown, review_text[start:end])
+            claimed.setdefault(number, []).append((audit.reference_id(ref.kind, canonical), mentions))
+    return {
+        (number, identity)
+        for number, found in claimed.items()
+        for identity, mine in found
+        for other, theirs in found
+        if other != identity and any(a < d and c < b for a, b in mine for c, d in theirs)
+    }
+
+
+def _read_by_sentence(
+    text: str, blocks: list[cites.Block]
+) -> tuple[list[tuple[int, cites.Ref]], list[tuple[int, cites.Unclassified]]]:
+    """The extractor run on one sentence at a time, so a reference repeated in a later sentence is listed there
+    too. Over the whole text it keeps only one of each, which is right for counting and wrong for an inventory."""
+    refs: list[tuple[int, cites.Ref]] = []
+    unclassified: list[tuple[int, cites.Unclassified]] = []
+    for number, sentence in enumerate(text_rules.split_sentences(text)):
+        found, unsure = cites.extract_references(sentence, blocks, [sentence])
+        refs += [(number, r) for r in found]
+        unclassified += [(number, u) for u in unsure]
+    return refs, unclassified
 
 
 _AUTOMATIC_TO_RESOLUTION = {
@@ -358,26 +444,26 @@ def _audit_item(attempt: sr.Attempt, key: Any, keyset: Any) -> dict[str, Any] | 
         basis,
         displayed_context_sha256=_displayed_hash(shown_blocks, delivery.counted_calls, delivery.calls_with_context),
     )
-    refs, unclassified = cites.extract_references(text, delivery.blocks, text_rules.split_sentences(text))
-    spans = _sentence_spans(text, review_text)
+    refs, unclassified = _read_by_sentence(text, delivery.blocks)
+    spans = _sentence_spans(text_rules.split_sentences(text), review_text)
     whole = (0, len(review_text))
     occurrences: list[dict[str, Any]] = []
     candidates = [
         {
             "sentence": text_rules.anonymize(u.sentence)[0],
-            "span": list(spans.get(u.sentence, whole)),
+            "span": list(spans[number]),
             "reason": text_rules.anonymize(u.reason)[0],
         }
-        for u in unclassified
+        for number, u in unclassified
     ]
     seen: set[tuple[tuple[int, int], str]] = set()
     rulings: dict[str, tuple[str, list[str]]] = {}
-    collapsed = 0
-    for ref in refs:
+    shared = _shared_mentions(refs, spans, review_text)
+    for number, ref in refs:
         # Reference fields are quoted from the text and the evidence, so they get the same anonymizing as the text.
         shown = {k: _anonymized(v) for k, v in cites.ledger_fields(ref).items()}
         canonical = audit.try_canonical_fields(ref.kind, shown)
-        sentence_span = spans.get(ref.sentence, whole)
+        sentence_span = spans[number]
         if canonical is None:
             # Not expressible in the ledger's format. It is shown for the auditor to look at, not dropped.
             candidates.append(
@@ -414,22 +500,27 @@ def _audit_item(attempt: sr.Attempt, key: Any, keyset: Any) -> dict[str, Any] | 
                 }
             )
             continue
-        if (sentence_span, identity) in seen:
-            collapsed += 1
-            continue
-        seen.add((sentence_span, identity))
-        occurrences.append(
-            {
-                "occ_id": f"e{len(occurrences)}",
-                "start": sentence_span[0],
-                "end": sentence_span[1],
-                "kind": ref.kind,
-                "fields": canonical,
-                "block_ids": block_ids,
-                "resolution": resolution,
-                "automatic": {"status": status, "note": note, "sentence": text_rules.anonymize(ref.sentence)[0]},
-            }
-        )
+        start, end = sentence_span
+        mentions = [] if sentence_span == whole else _mention_spans(ref, shown, review_text[start:end])
+        if (number, identity) in shared:
+            mentions = []
+        for span in [(start + a, start + b) for a, b in mentions] or [sentence_span]:
+            # The same span and reference again is one mention read twice, which the ledger refuses to hold.
+            if (span, identity) in seen:
+                continue
+            seen.add((span, identity))
+            occurrences.append(
+                {
+                    "occ_id": f"e{len(occurrences)}",
+                    "start": span[0],
+                    "end": span[1],
+                    "kind": ref.kind,
+                    "fields": canonical,
+                    "block_ids": block_ids,
+                    "resolution": resolution,
+                    "automatic": {"status": status, "note": note, "sentence": text_rules.anonymize(ref.sentence)[0]},
+                }
+            )
     return {
         "attempt_id": attempt.attempt_id,
         "scenario_id": attempt.scenario_id,
@@ -443,7 +534,9 @@ def _audit_item(attempt: sr.Attempt, key: Any, keyset: Any) -> dict[str, Any] | 
         },
         "provisional_inventory": occurrences,
         "unclassified_candidates": candidates,
-        "collapsed_duplicate_references": collapsed,
+        # An occurrence is one place a reference is written; citation counts are over distinct references.
+        "occurrence_count": len(occurrences),
+        "distinct_reference_count": len({identity for _, identity in seen}),
         "kinds": list(audit.KINDS),
         "resolutions": list(audit.RESOLUTIONS),
         "findings": {action: list(findings) for action, findings in audit.FINDINGS.items()},

@@ -74,22 +74,14 @@ def test_a_signed_audit_gives_the_result_of_record_and_groups_repeats(world: dic
     records = records_for(world, attempt(1, TWICE))
     before, packets = run(world, records)
     assert citations(before)["result"] is None and before["summary"]["overall"]["citations"]["final"] is False
-    audit_step(world, packets, 1, "begin")
-    # The extractor lists a repeated reference once, so the auditor records the second place it appears.
-    item = json.loads(packets.read_text())["items"][0]
-    found = {k: v for k, v in item["provisional_inventory"][0].items() if k not in ("occ_id", "automatic")}
-    start = item["review_text"].rindex("The log at")
-    again = {**found, "start": start, "end": len(item["review_text"])}
-    added = ["--ruling", "omitted_reference", "--replacement", json.dumps(again), "--reason", "repeated"]
-    audit_step(world, packets, 1, "add", *added)
-    audit_step(world, packets, 1, "signoff")
+    sign(world, packets, 1)
 
     scores, _ = run(world, records)
 
     one = citations(scores)
     assert (one["result"], one["refs_total"], one["refs_resolved"], one["refs_weak"]) == ("pass", 1, 1, 1)
     assert len(one["references"][0]["occurrences"]) == 2
-    assert one["audit"]["status"] == "complete" and one["audit"]["ledger_revision"] > 0
+    assert one["audit"]["status"] == "complete" and one["audit"]["ledger_revision"] == 0
     assert one["audit"]["binding"]["corrected_inventory_sha256"] == one["audit"]["corrected_inventory_sha256"]
     assert scores["citation_audit"]["ledger"]["sha256"] == sr.digest(world["ledger"].read_bytes())
     summary = scores["summary"]["overall"]["citations"]
@@ -320,3 +312,53 @@ def test_the_published_hash_is_of_the_bytes_that_were_scored(
 
     assert scores["citation_audit"]["ledger"]["sha256"] == sr.digest(unsigned)
     assert citations(scores)["audit"]["status"] == "pending" and citations(scores)["result"] is None
+
+
+def inventory(world: dict[str, Path], reasoning: str) -> tuple[dict[str, Any], Path, Path]:
+    records = records_for(world, attempt(1, reasoning))
+    _, packets = run(world, records)
+    return json.loads(packets.read_text())["items"][0], packets, records
+
+
+def listed(item: dict[str, Any]) -> list[str]:
+    return [item["review_text"][o["start"] : o["end"]] for o in item["provisional_inventory"]]
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "places"),
+    [
+        (TWICE, [GOOD, "The log at 10:02:11 confirms it again."]),
+        (GOOD + " " + GOOD, [GOOD, GOOD]),
+        ("The log at 10:02:11 failed, and again the log at 10:02:11 shows it.", ["10:02:11", "10:02:11"]),
+        ("Deploy a1b2c3d4 rotated it; deploy a1b2c3d4 is the change.", ["a1b2c3d4", "a1b2c3d4"]),
+        ("Metric handshake_errors rose to 5 and handshake_errors stayed high.", ["handshake_errors"] * 2),
+    ],
+)
+def test_every_repeated_occurrence_is_listed_with_its_own_span(
+    world: dict[str, Path], reasoning: str, places: list[str]
+) -> None:
+    item, packets, records = inventory(world, reasoning)
+
+    assert listed(item) == places
+    assert len({(o["start"], o["end"]) for o in item["provisional_inventory"]}) == len(places)
+    assert (item["occurrence_count"], item["distinct_reference_count"]) == (len(places), 1)
+    sign(world, packets, 1)
+    one = citations(run(world, records)[0])
+    assert one["refs_total"] == 1 and len(one["references"][0]["occurrences"]) == len(places)
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        'At 10:02:11 the log showed "handshake failed"; at 10:02:11 it also showed "certificate has expired".',
+        "The runbook TLS renewal lines 15-20 and runbook TLS renewal lines 21-25 apply.",
+        'The log at 10:02:11 showed "handshake failed" and at 10:05:00 showed "handshake failed".',
+    ],
+)
+def test_different_references_sharing_a_token_are_not_given_each_others_mentions(
+    world: dict[str, Path], reasoning: str
+) -> None:
+    item, _, _ = inventory(world, reasoning)
+
+    assert listed(item) == [reasoning, reasoning]
+    assert (item["occurrence_count"], item["distinct_reference_count"]) == (2, 2)

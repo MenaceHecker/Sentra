@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from evaluation.records import RecordError, read_records
+from evaluation.records import RecordError, parse_records
 
 from evaluator import score_audit as audit
 from evaluator import score_citations as cites
@@ -26,7 +26,7 @@ from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "4"
+SCORER_VERSION = "5"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
@@ -84,20 +84,18 @@ def load_sweeps(paths: list[Path], manifest: dict[str, Any]) -> Loaded:
     seen_sweeps: set[str] = set()
     by_id: dict[str, Attempt] = {}
     for number, path in enumerate(paths, start=1):
-        before: bytes | None = None
+        # Read once: the published hash is of the very bytes that were parsed and scored.
+        data: bytes | None = None
         records: list[dict[str, Any]] | None = None
         try:
-            before = path.read_bytes()
-            records = read_records(path)
-            after = path.read_bytes()
+            data = path.read_bytes()
+            records = parse_records(data)
         except (OSError, RecordError):
-            after = None
-        if before is None or records is None or after is None:
+            pass
+        if data is None or records is None:
             raise _fail(f"records file {number}: unreadable or corrupt")
-        if after != before:
-            raise _fail(f"records file {number}: changed while it was being read")
         file_info = _check_file(number, path, records, manifest, seen_sweeps, splits)
-        file_info["sha256"], file_info["bytes"] = digest(before), len(before)
+        file_info["sha256"], file_info["bytes"] = digest(data), len(data)
         loaded.files.append(file_info)
         started: dict[str, dict[str, Any]] = {}
         finished: dict[str, dict[str, Any]] = {}
