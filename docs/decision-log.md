@@ -33,10 +33,10 @@
 
 ## D-4: Retry provenance
 
-- **Status:** proposed.
-- **Decision:** Item 15 introduces retry-provenance version 1. Explicit links identify calls repeating earlier failed or unusable calls; absent or unsupported provenance means unknown.
-- **Why:** Existing call order and request content do not establish retry identity. Missing metadata must not become zero.
-- **Changes:** Record attempt-scoped invocation identities, retry relationships and provenance coverage. For the current Mode A fail-stop implementation, explicit non-retry classification is permitted only when the execution's pinned runtime and disabled SDK retries are established. A configuration assertion alone is insufficient. Genuine retry-capable paths must supply scheduler-origin links. Bump harness and scorer versions; old records remain readable with retries null.
+- **Status:** accepted by the coordinator on 24 December 2026.
+- **Decision:** Item 15 uses retry-provenance version 1. Per-call evidence for SDK retries being disabled is the provider, SDK version and effective `max_retries` read from the client that sent that call. This evidence is supported only for `anthropic` SDK version `2.23.0`. A configuration assertion by itself is not evidence. Retry links may target only an earlier sent call whose outcome was `api_error` or `unusable`. Invalid provenance leaves that run's retry count `null` and records a finding.
+- **Why:** Existing call order and request content do not establish retry identity. Missing or unsupported metadata must not become zero.
+- **Changes:** Records carry attempt-scoped invocation identities, retry relationships and provenance coverage. The current Mode A fail-stop implementation can report zero only when every sent call has supported client evidence and every invocation is covered. Old records remain readable with retries `null`.
 - **Not changed:** No new retries, SDK-policy changes, investigator behavior, approval behavior, call/revision limits or token/cost rules. Whole-investigation reruns remain separate.
 - **Comparability:** Freeze supported provenance sources and validation rules before collection. Unsupported or incomplete capture remains unknown. Do not retrospectively populate zero or infer links in historical records.
 
@@ -75,3 +75,16 @@
 - **Changes:** Items 35 to 37 create a redaction policy, export manifest, tested public bundle and coordinator-approved publication. Include model outputs, delivered evidence, usage/timings and per-run results where permitted; document omissions and limits on independent reproduction.
 - **Not changed:** Answer-key isolation, private review storage, approval behavior and the prohibition on publishing secrets. The public bundle is never mounted or ingested into an active benchmark runtime.
 - **Comparability:** Preserve immutable private originals and hashes. Publish only after final collection and review. Public exposure means the published scenario set cannot later be represented as unseen held-back evaluation material.
+
+## D-9: Mode A prerequisite version record
+
+- **Status:** recorded by the coordinator on 24 December 2026 from the merged v2 history at `1170fe5`.
+- **Decision:** The item 10 baseline uses scorer version 6, harness version 3 and retry-provenance version 1. The version transitions below are part of the baseline's comparability record.
+- **Why:** Records scored under materially different citation, retry or provenance rules must not be presented as comparable.
+- **Changes:**
+  - Scorer version 3 introduced audited citation scoring (commit `0b8a415`).
+  - Scorer version 4 added retry counting from established provenance (commit `f53f629`); harness version 2 recorded retry provenance and coverage (commit `462b145`).
+  - Scorer version 5 added every repeated reference occurrence to audit packets (commit `e66bac9`) and hashed and parsed records from the same read (commit `0e01ae7`, using the byte parser from `d9d400c`).
+  - Scorer version 6 verifies rubric provenance only from a well-formed launch value (commit `4ada27b`). Harness version 3 records the declared rubric version (commit `17124a7`); generated setups report simulator generator version `g1` (commit `e7e5932`, carried through setup by `bae3d4f`).
+- **Not changed:** These entries do not authorize collection, change the approval gate or expose held-back material.
+- **Comparability:** Freeze the versions above before the first baseline run. Any later scoring, audit or collection change needs its own version and a new decision-log entry before results are compared.
