@@ -182,7 +182,8 @@ def test_a_failed_attempt_and_its_rerun_are_two_separate_scored_attempts(tmp_pat
     failed = (started(aid(1), "checkout-500s"), finished(aid(1), "checkout-500s", status="investigation_failed"))
     first = write_sweep(tmp_path / "a", "s1", [failed])
     rerun = good_attempt(2, verified=True)
-    rerun = (started(aid(2), "checkout-500s", rerun_of={"sweep_id": "s1", "attempt_id": aid(1)}), rerun[1])
+    link = {"sweep_id": "s1", "attempt_id": aid(1)}
+    rerun = ({**rerun[0], "rerun_of": link}, rerun[1])
     second = write_sweep(tmp_path / "b", "s2", [rerun])
 
     loaded = sr.load_sweeps([first, second], MANIFEST)
@@ -444,7 +445,7 @@ def test_the_fixture_version_in_a_record_is_checked_against_the_key(version: str
 
 def test_a_fully_matching_provenance_raises_no_gap() -> None:
     start, end = good_attempt(1, fixture_version="d1")
-    end["rubric_version"] = "r1"
+    start["rubric_version"] = "r1"
 
     assert "provenance_gap" not in scored(start, end)["flags"]
 
@@ -458,9 +459,9 @@ def test_the_rubric_version_is_reported_absent_not_invented() -> None:
 
 def test_a_rubric_version_in_a_record_is_compared_with_the_keys() -> None:
     start, end = good_attempt(1)
-    end["rubric_version"] = "r1"
+    start["rubric_version"] = "r1"
     assert scored(start, end)["provenance"]["rubric_version_check"] == "match"
-    end["rubric_version"] = "r2"
+    start["rubric_version"] = "r2"
     assert scored(start, end)["provenance"]["rubric_version_check"] == "mismatch"
 
 
