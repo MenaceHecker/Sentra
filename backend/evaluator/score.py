@@ -9,6 +9,10 @@
                                    --area yes|no|cannot_decide --other-claim yes|no [--other-claim-what "<text>"]
                                    [--amounts-to none|true_cause|forbidden:<n>] --reason "<why>"
                                    (--amounts-to is required with --other-claim yes)
+    python -m evaluator.score audit --ledger /abs/ledger.jsonl --packets /abs/score-<run>.citation-audit.json
+                                   --attempt <id> --action status|begin|add|delete|change|split|merge|signoff
+                                   [--reviewer <name>] [--ruling <finding>] [--target <occurrence> ...]
+                                   [--replacement '<json>' ...] [--reason "<why>"]
     python -m evaluator.score decide --decisions /abs/decisions.jsonl --kind citation --attempt <id>
                                    --item <item> --ruling <ruling> --reason "<why>" [--supersedes <decision id>]
 
@@ -16,6 +20,12 @@ The grade of record for every hypothesis is a whole-hypothesis human ruling (doc
 wording rules only produce a provisional annotation. `run` writes one blind packet per hypothesis; `rule` records
 a ruling bound to the packet it was made from; a ruling that is incomplete or no longer matches the inputs is
 rejected and the run stays `needs-review`.
+
+`run` also writes one citation audit packet per hypothesis (D-3): the complete anonymized text, every evidence block
+delivered to that attempt and the scorer's provisional reference inventory. `audit` appends the steps of the
+audit to a private ledger: `begin` records that inventory unchanged, corrections are appended on top of it, and an
+explicit `signoff` says the audit is complete. A per-reference `decide` record is only a provisional input and
+never makes an audit complete.
 
 Nothing here starts a backend, a database, an HTTP call or a model call, and nothing from the runtime is
 imported. The order of work is fixed: the requested scenarios are checked against the manifest, the records'
@@ -27,19 +37,25 @@ and file names; no record, key, decision or reason text is ever printed.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import stat
 import sys
 import time
+import traceback
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from evaluation.selection import SelectionError, load_manifest, select_attempts
 
+from evaluator import score_audit as audit
+from evaluator import score_citations as cites
 from evaluator import score_records as sr
 from evaluator import score_review as review
 from evaluator import score_text as text_rules
@@ -106,22 +122,100 @@ def _write_all(fd: int, data: bytes) -> None:
     os.fsync(fd)
 
 
+def _cut_back(fd: int, size: int) -> bool:
+    """Undo a write through the descriptor that made it, so no other file can be touched. False if not confirmed."""
+    try:
+        os.ftruncate(fd, size)
+        os.fsync(fd)
+    except OSError:
+        return False
+    return True
+
+
 def _write_exclusive(directory: Path, name: str, payload: Any) -> str:
+    """Create a new output file. A failed write leaves it empty rather than deleted: by then the name may belong
+    to someone else's file, and no check before an unlink can rule that out."""
     data = (json.dumps(payload, indent=2, sort_keys=True, default=str, allow_nan=False) + "\n").encode()
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = -1
-    failed = False
+    written = False
+    note = ""
     try:
         fd = os.open(directory / name, flags, 0o600)
         _write_all(fd, data)
-    except OSError:
-        failed = True  # the OSError can carry a private path, so it is neither chained nor printed
+        written = True
+    except BaseException as exc:
+        if fd >= 0:
+            note = "; an empty file remains" if _cut_back(fd, 0) else "; a partial file may remain"
+        if not isinstance(exc, Exception):
+            raise  # an interrupt is not turned into a refusal
     finally:
         if fd >= 0:
-            os.close(fd)
-    if failed:
-        raise sr.ScoreError("an output file could not be created (outputs are never overwritten)")
+            try:
+                os.close(fd)
+            except OSError:
+                if written:
+                    written, note = False, "; the file may not be complete"
+    if not written:
+        # Raised outside the except block: the original error can carry a private path, so it is not chained.
+        raise sr.ScoreError(
+            f"an output file could not be created (outputs are never overwritten){note}. "
+            "Do not use any output of this run"
+        )
     return name
+
+
+APPENDED, UNCHANGED, UNCERTAIN = "appended", "unchanged", "uncertain"
+
+
+def _append_private(path: Path, data: bytes) -> str:
+    """Append to a private evaluator file. The mode given at creation only applies to a new file, so the opened
+    descriptor itself is checked and tightened before any review text goes in.
+
+    Returns APPENDED, UNCHANGED (the record is not in the file) or UNCERTAIN (all or part of it may be). A failed
+    write is cut back to the previous size, under a lock so that another command's record is never cut. A failed
+    close is UNCERTAIN: the record was synced, but success cannot be claimed. The OSError can carry a private
+    path, so it is neither chained nor printed."""
+    fd = -1
+    size = -1  # known only once nothing but this call's own write can change the file
+    outcome = UNCHANGED
+    try:
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        size = os.fstat(fd).st_size
+        # A last line that lost its newline would otherwise run into this record.
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            data = b"\n" + data
+        _write_all(fd, data)
+        outcome = APPENDED
+    except BaseException as exc:
+        if size >= 0 and not _cut_back(fd, size):
+            outcome = UNCERTAIN
+        if not isinstance(exc, Exception):
+            if outcome == UNCERTAIN:
+                print(_append_refusal(outcome, "record"))
+            raise
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                if outcome == APPENDED:
+                    outcome = UNCERTAIN
+    return outcome
+
+
+def _append_refusal(outcome: str, what: str) -> str:
+    if outcome == UNCHANGED:
+        return f"REFUSED: the {what} could not be appended; the file is unchanged"
+    return (
+        f"REFUSED: writing the {what} failed and it is not confirmed undone; all or part of it may be in the file. "
+        "Check the file before running anything again"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +301,169 @@ def _citation_packets(rows: list[dict[str, Any]], by_id: dict[str, sr.Attempt]) 
     return packets
 
 
+def _sentence_spans(text: str, review_text: str) -> dict[str, tuple[int, int]]:
+    """Where each sentence of the original text sits in the anonymized review text, as half open code point
+    spans. A sentence that cannot be found there (an anonymizing replacement can straddle a line break) is given
+    the whole review text rather than a guess, which is wider but never wrong."""
+    spans: dict[str, tuple[int, int]] = {}
+    cursor = 0
+    for sentence in text_rules.split_sentences(text):
+        anonymized = text_rules.anonymize(sentence)[0]
+        at = review_text.find(anonymized, cursor)
+        if at < 0:
+            at = review_text.find(anonymized)
+        span = (at, at + len(anonymized)) if at >= 0 else (0, len(review_text))
+        spans.setdefault(sentence, span)
+        if at >= 0:
+            cursor = span[1]
+    return spans
+
+
+_AUTOMATIC_TO_RESOLUTION = {
+    "resolved": "resolved",
+    "resolved-weak": "resolved_weak",
+    "unresolved": "unresolved",
+    "ambiguous": "unresolved_ambiguous",
+}
+
+
+def _anonymized(value: Any) -> Any:
+    return text_rules.anonymize(value)[0] if isinstance(value, str) else value
+
+
+def _audit_item(attempt: sr.Attempt, key: Any, keyset: Any) -> dict[str, Any] | None:
+    """One citation audit packet for a hypothesis: the complete anonymized text, every evidence block actually
+    delivered to this attempt, and the scorer's provisional reference inventory, written in the audit ledger's own
+    format so it can be recorded unchanged as the original extraction. Nothing in it is a verdict on the cause, and
+    there is no key content or mode word. Text from a failed run is packeted like any other."""
+    inv = (attempt.finished or {}).get("investigation") or {}
+    hyp = (inv.get("hypotheses") or [{}])[-1]
+    text = f"{hyp.get('summary') or ''}\n{hyp.get('reasoning') or ''}".strip()
+    if not text:
+        return None
+    review_text, replaced = text_rules.anonymize(text)
+    delivery = sr.attempt_blocks(attempt)
+    delivered = [b.view() for b in delivery.blocks] if delivery.verifiable else None
+    basis = audit.AuditInputs(
+        attempt_id=attempt.attempt_id,
+        scenario_id=attempt.scenario_id,
+        final_text=text,
+        review_text=review_text,
+        key=key,
+        keys_version=keyset.keys_version,
+        anonymization_version=text_rules.ANONYMIZATION_VERSION,
+        delivered=delivered,
+    ).basis()
+    shown_blocks = (
+        None
+        if delivered is None
+        else [
+            {"block_id": b["block_id"], "kind": b["kind"], "text": text_rules.anonymize(b["text"])[0]}
+            for b in delivered
+        ]
+    )
+    basis = replace(
+        basis,
+        displayed_context_sha256=_displayed_hash(shown_blocks, delivery.counted_calls, delivery.calls_with_context),
+    )
+    refs, unclassified = cites.extract_references(text, delivery.blocks, text_rules.split_sentences(text))
+    spans = _sentence_spans(text, review_text)
+    whole = (0, len(review_text))
+    occurrences: list[dict[str, Any]] = []
+    candidates = [
+        {
+            "sentence": text_rules.anonymize(u.sentence)[0],
+            "span": list(spans.get(u.sentence, whole)),
+            "reason": text_rules.anonymize(u.reason)[0],
+        }
+        for u in unclassified
+    ]
+    seen: set[tuple[tuple[int, int], str]] = set()
+    rulings: dict[str, tuple[str, list[str]]] = {}
+    collapsed = 0
+    for ref in refs:
+        # Reference fields are quoted from the text and the evidence, so they get the same anonymizing as the text.
+        shown = {k: _anonymized(v) for k, v in cites.ledger_fields(ref).items()}
+        canonical = audit.try_canonical_fields(ref.kind, shown)
+        sentence_span = spans.get(ref.sentence, whole)
+        if canonical is None:
+            # Not expressible in the ledger's format. It is shown for the auditor to look at, not dropped.
+            candidates.append(
+                {
+                    "sentence": text_rules.anonymize(ref.sentence)[0],
+                    "span": list(sentence_span),
+                    "reason": "the extractor found a reference the ledger cannot store as it stands",
+                }
+            )
+            continue
+        if delivered is None:
+            resolution, block_ids, status, note = "unavailable", [], "unverifiable", ""
+        else:
+            res = cites.resolve(ref, delivery.blocks)
+            resolution = _AUTOMATIC_TO_RESOLUTION[res.status]
+            block_ids = sorted(res.blocks)
+            status, note = res.status, text_rules.anonymize(res.note or "")[0]
+            if resolution in ("resolved", "resolved_weak") and not block_ids:
+                resolution = "unresolved_ambiguous"
+            if resolution == "unresolved":
+                block_ids = []
+        identity = audit.reference_id(ref.kind, canonical)
+        if rulings.setdefault(identity, (resolution, block_ids)) != (resolution, block_ids):
+            # The same reference once canonicalized, but read differently here. Both readings are for the auditor.
+            candidates.append(
+                {
+                    "sentence": text_rules.anonymize(ref.sentence)[0],
+                    "span": list(sentence_span),
+                    "reason": "a second reading of an already listed reference came out differently",
+                    "kind": ref.kind,
+                    "fields": canonical,
+                    "automatic_resolution": resolution,
+                    "block_ids": block_ids,
+                }
+            )
+            continue
+        if (sentence_span, identity) in seen:
+            collapsed += 1
+            continue
+        seen.add((sentence_span, identity))
+        occurrences.append(
+            {
+                "occ_id": f"e{len(occurrences)}",
+                "start": sentence_span[0],
+                "end": sentence_span[1],
+                "kind": ref.kind,
+                "fields": canonical,
+                "block_ids": block_ids,
+                "resolution": resolution,
+                "automatic": {"status": status, "note": note, "sentence": text_rules.anonymize(ref.sentence)[0]},
+            }
+        )
+    return {
+        "attempt_id": attempt.attempt_id,
+        "scenario_id": attempt.scenario_id,
+        "review_text": review_text,
+        "anonymization_replacements": replaced,
+        "delivered_context": {
+            "available": delivered is not None,
+            "counted_calls": delivery.counted_calls,
+            "calls_with_context": delivery.calls_with_context,
+            "blocks": shown_blocks or [],
+        },
+        "provisional_inventory": occurrences,
+        "unclassified_candidates": candidates,
+        "collapsed_duplicate_references": collapsed,
+        "kinds": list(audit.KINDS),
+        "resolutions": list(audit.RESOLUTIONS),
+        "findings": {action: list(findings) for action, findings in audit.FINDINGS.items()},
+        "basis": basis.to_dict(),
+    }
+
+
+def _audit_packets(attempts: list[sr.Attempt], keys: dict[str, Any], keyset: Any) -> list[dict[str, Any]]:
+    items = [_audit_item(a, keys[a.scenario_id], keyset) for a in attempts]
+    return sorted((i for i in items if i is not None), key=lambda i: i["attempt_id"])
+
+
 def run(args: argparse.Namespace) -> int:
     manifest = load_manifest()
     # 1. The requested scenarios, from the manifest alone.
@@ -234,6 +491,8 @@ def run(args: argparse.Namespace) -> int:
         )
     except review.RulingFileError as exc:
         raise sr.ScoreError(str(exc)) from None
+    except RecursionError:
+        raise sr.ScoreError("the rulings file is nested too deeply") from None
     prices = _load_prices(args.prices)
     # 3. Only now the frozen keys.
     keyset = load_answer_keys(args.evaluator_dir, require_frozen=True)
@@ -302,6 +561,7 @@ def run(args: argparse.Namespace) -> int:
     run_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:8]}"
     cause = _cause_review(rows, keys, by_id)
     packets = _citation_packets(rows, by_id)
+    audit_items = _audit_packets(attempts, keys, keyset)
     written = [
         _write_exclusive(out_dir, f"score-{run_id}.scores.json", scores),
         _write_exclusive(
@@ -323,6 +583,17 @@ def run(args: argparse.Namespace) -> int:
                 "packets": packets,
             },
         ),
+        _write_exclusive(
+            out_dir,
+            f"score-{run_id}.citation-audit.json",
+            {
+                "scorer_version": sr.SCORER_VERSION,
+                "audit_protocol_version": audit.AUDIT_PROTOCOL_VERSION,
+                "audit_method_version": audit.AUDIT_METHOD_VERSION,
+                "anonymization_version": text_rules.ANONYMIZATION_VERSION,
+                "items": audit_items,
+            },
+        ),
     ]
     flagged = sum(1 for r in rows if r["flags"])
     overall = scores["summary"]["overall"]["review"]
@@ -331,7 +602,7 @@ def run(args: argparse.Namespace) -> int:
         f"scored {len(rows)} attempt(s); {flagged} flagged for written review; "
         f"{len(cause)} hypothesis review packet(s); {overall['pending_for_accuracy']} pending for accuracy, "
         f"{overall['pending_for_false_cause']} pending for false-cause; {rejected} ruling(s) rejected; "
-        f"{len(packets)} citation packet(s)"
+        f"{len(packets)} citation packet(s); {len(audit_items)} citation audit packet(s)"
     )
     for name in written:
         print(f"wrote {name}")
@@ -379,26 +650,47 @@ def decide(args: argparse.Namespace) -> int:
         "scorer_version": sr.SCORER_VERSION,
     }
     data = (json.dumps(line, sort_keys=True) + "\n").encode()
-    fd = -1
-    failed = False
-    try:
-        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        # The mode above only applies when the file is created. An older, looser file is tightened on the
-        # descriptor itself before any review text goes in.
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("not a regular file")
-        os.fchmod(fd, 0o600)
-        _write_all(fd, data)
-    except OSError:
-        failed = True
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if failed:
-        print("REFUSED: the decision could not be appended")
+    outcome = _append_private(candidate, data)
+    if outcome != APPENDED:
+        print(_append_refusal(outcome, "decision"))
         return 1
     print(f"recorded decision {line['decision_id']} (line {line['seq']})")
     return 0
+
+
+def _read_packets(path: Path, label: str) -> dict[str, Any]:
+    """A packets file this command wrote earlier, read back as untrusted. It has to be an object holding a list of
+    items, with sane nesting and text that can be encoded (JSON escapes such as \\ud800 parse fine but cannot be
+    hashed or written). Every failure is a fixed sentence with nothing from the file in it."""
+    try:
+        data = _read_strict_json(path, label)
+    except RecursionError:
+        raise sr.ScoreError(f"{label}: nested too deeply") from None
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise sr.ScoreError(f"{label}: no list of items")
+    if audit.unsafe_text(data):
+        raise sr.ScoreError(f"{label}: contains text that cannot be used or is nested too deeply")
+    return data
+
+
+def _select_packet(packets: dict[str, Any], attempt_id: str, label: str) -> Any:
+    """The one packet for an attempt, or None. Two packets for one attempt are refused rather than resolved by the
+    order of the file."""
+    found = [p for p in packets["items"] if isinstance(p, dict) and p.get("attempt_id") == attempt_id]
+    if len(found) > 1:
+        raise sr.ScoreError(f"{label}: more than one packet for that attempt")
+    return found[0] if found else None
+
+
+def _rule_packet_ok(packet: dict[str, Any]) -> bool:
+    forbidden = packet.get("forbidden_items")
+    return (
+        isinstance(packet.get("scenario_id"), str)
+        and isinstance(packet.get("binding"), dict)
+        and isinstance(forbidden, list)
+        and all(isinstance(e, dict) and isinstance(e.get("item"), str) for e in forbidden)
+    )
 
 
 def rule(args: argparse.Namespace) -> int:
@@ -415,12 +707,13 @@ def rule(args: argparse.Namespace) -> int:
     ):
         print("REFUSED: the rulings file must be an absolute path outside the repository")
         return 2
-    packets = _read_strict_json(_outside_repo(args.packets, want="file", what="the review packets"), "review packets")
-    packet = next(
-        (p for p in packets.get("items", []) if isinstance(p, dict) and p.get("attempt_id") == attempt_id), None
-    )
+    packets = _read_packets(_outside_repo(args.packets, want="file", what="the review packets"), "review packets")
+    packet = _select_packet(packets, attempt_id, "review packets")
     if packet is None:
         print("REFUSED: that attempt has no packet in the review packets file")
+        return 2
+    if not _rule_packet_ok(packet):
+        print("REFUSED: the packet for that attempt is malformed")
         return 2
     forbidden: dict[str, str] = {}
     for pair in args.forbidden:
@@ -469,30 +762,241 @@ def rule(args: argparse.Namespace) -> int:
         print("REFUSED: the ruling is incomplete or not valid: " + ", ".join(problems))
         return 2
     data = (json.dumps(ruling, sort_keys=True) + "\n").encode()
-    fd = -1
-    failed = False
-    try:
-        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        # The mode above only applies when the file is created. An older, looser file is tightened on the
-        # descriptor itself before any review text goes in.
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("not a regular file")
-        os.fchmod(fd, 0o600)
-        _write_all(fd, data)
-    except OSError:
-        failed = True
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if failed:
-        print("REFUSED: the ruling could not be appended")
+    outcome = _append_private(candidate, data)
+    if outcome != APPENDED:
+        print(_append_refusal(outcome, "ruling"))
         return 1
     print(f"recorded ruling {ruling['ruling_id']} (line {ruling['seq']})")
     return 0
 
 
+def _displayed_hash(blocks: list[dict[str, Any]] | None, counted_calls: Any, calls_with_context: Any) -> str:
+    """One hash over everything the evidence section of a packet shows: the anonymized blocks and the capture
+    counts beside them."""
+    payload = {
+        "blocks": audit.delivered_context_sha256(blocks),
+        "counted_calls": counted_calls,
+        "calls_with_context": calls_with_context,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _displayed_evidence_matches(context: Any, basis: audit.AuditBasis) -> bool:
+    """The evidence shown to the reviewer is the evidence the packet was bound to: the same keys, availability,
+    capture counts, block ids and kinds as what was delivered, and the same anonymized text as when the packet was
+    written. Everything is type checked before it is used, because the packet file is not trusted."""
+    keys = {"available", "counted_calls", "calls_with_context", "blocks"}
+    if not isinstance(context, dict) or set(context) != keys or not isinstance(context["blocks"], list):
+        return False
+    blocks = context["blocks"]
+    if not (_is_count(context["counted_calls"]) and _is_count(context["calls_with_context"])):
+        return False
+    if context["available"] is not (basis.delivered_kinds is not None):
+        return False
+    if not all(
+        isinstance(b, dict)
+        and set(b) == {"block_id", "kind", "text"}
+        and all(isinstance(b[k], str) for k in ("block_id", "kind", "text"))
+        for b in blocks
+    ):
+        return False
+    if basis.delivered_kinds is None:
+        shown = None if blocks == [] else blocks
+        if shown is not None:
+            return False
+    else:
+        if (
+            len(blocks) != len(basis.delivered_kinds)
+            or {b["block_id"]: b["kind"] for b in blocks} != basis.delivered_kinds
+        ):
+            return False
+        shown = blocks
+    return (
+        _displayed_hash(shown, context["counted_calls"], context["calls_with_context"])
+        == basis.displayed_context_sha256
+    )
+
+
+REOPEN_FIELDS = {"ledger_revision", "corrected_inventory_sha256"}
+
+
+def audit_record(args: argparse.Namespace) -> int:
+    """Record one step of a citation audit, or report where an attempt's audit stands.
+
+    Every step is validated against the ledger as it would be after the step, with the same checks the scorer
+    applies later (evaluator/score_audit.py), and refused without writing anything if the result would be
+    rejected. Nothing here prints a reference, a reason or any text: only fixed words, ids and counts."""
+    attempt_id, action = args.attempt, args.action
+    if not review.HEX32.match(attempt_id):
+        print("REFUSED: an attempt id is required")
+        return 2
+    candidate = Path(args.ledger)
+    if (
+        not candidate.is_absolute()
+        or not candidate.parent.is_dir()
+        or candidate.parent.resolve().is_relative_to(REPO_ROOT)
+    ):
+        print("REFUSED: the ledger must be an absolute path outside the repository")
+        return 2
+    header = _read_packets(_outside_repo(args.packets, want="file", what="the audit packets"), "audit packets")
+    item = _select_packet(header, attempt_id, "audit packets")
+    if item is None:
+        print("REFUSED: that attempt has no packet in the audit packets file")
+        return 2
+    try:
+        basis = audit.AuditBasis.from_dict(item.get("basis"))
+    except ValueError:
+        print("REFUSED: the packet's binding is missing or malformed")
+        return 2
+    if basis.attempt_id != attempt_id:
+        print("REFUSED: the packet's binding is for a different attempt")
+        return 2
+    if not _displayed_evidence_matches(item.get("delivered_context"), basis):
+        print("REFUSED: the displayed evidence does not match the packet's binding")
+        return 2
+    shown = item.get("review_text")
+    if (
+        not isinstance(shown, str)
+        or len(shown) != basis.review_text_len
+        or hashlib.sha256(shown.encode("utf-8")).hexdigest() != basis.review_text_sha256
+    ):
+        print("REFUSED: the displayed review text does not match the packet's binding")
+        return 2
+    if (
+        header.get("audit_protocol_version") != audit.AUDIT_PROTOCOL_VERSION
+        or header.get("audit_method_version") != audit.AUDIT_METHOD_VERSION
+        or header.get("anonymization_version") != text_rules.ANONYMIZATION_VERSION
+        or basis.anonymization_version != text_rules.ANONYMIZATION_VERSION
+    ):
+        print("REFUSED: the packets were made for a different audit protocol, method or anonymization version")
+        return 2
+    try:
+        grouped = audit.load_ledger(
+            _outside_repo(args.ledger, want="file", what="the ledger") if candidate.exists() else None
+        )
+    except audit.LedgerFileError as exc:
+        raise sr.ScoreError(str(exc)) from None
+    records = grouped.get(attempt_id, [])
+    state = audit.check_audit(records, basis)
+    if action == "status":
+        print(f"audit status for {attempt_id}: {state.status}")
+        if state.problems:
+            print("problems: " + ", ".join(state.problems))
+        if state.stale_fields:
+            print("stale: " + ", ".join(state.stale_fields))
+        if state.working_inventory is not None:
+            print(f"{len(state.working_inventory)} reference(s) in the working inventory")
+        return 0
+
+    reviewer = (args.reviewer or "").strip()
+    if not reviewer or len(reviewer) > 200:
+        print("REFUSED: a reviewer is required")
+        return 2
+    last_seq = max((r["seq"] for rs in grouped.values() for r in rs), default=0)
+    now = datetime.now(UTC).isoformat()
+    common = {
+        "record_id": uuid.uuid4().hex,
+        "seq": last_seq + 1,
+        "attempt_id": attempt_id,
+        "protocol_version": audit.AUDIT_PROTOCOL_VERSION,
+    }
+    record: dict[str, Any]
+    if action == "begin":
+        if records:
+            print("REFUSED: the audit for this attempt has already begun")
+            return 2
+        inventory = item.get("provisional_inventory")
+        if not isinstance(inventory, list) or not all(isinstance(o, dict) for o in inventory):
+            print("REFUSED: the packet has no usable provisional inventory")
+            return 2
+        record = {
+            **common,
+            "record_type": "extraction",
+            "binding": audit.expected_input_binding(basis),
+            "created_at": now,
+            "extractor_version": f"scorer-{sr.SCORER_VERSION}",
+            # The scorer's own inventory, copied as it stands. Its notes on how it got there stay in the packet.
+            "occurrences": [{k: v for k, v in o.items() if k != "automatic"} for o in inventory],
+        }
+    elif action == "signoff":
+        if args.ruling or args.target or args.replacement or args.reason:
+            print("REFUSED: a sign-off takes only a reviewer")
+            return 2
+        binding = audit.signoff_binding(records, basis)
+        if binding is None:
+            print("REFUSED: there is nothing to sign yet, or the ledger for this attempt is rejected")
+            return 2
+        record = {
+            **common,
+            "record_type": "signoff",
+            "binding": binding,
+            "method_version": audit.AUDIT_METHOD_VERSION,
+            "audit_complete": True,
+            "reviewer": reviewer,
+            "timestamp": now,
+        }
+    else:
+        replacements: list[Any] = []
+        for raw in args.replacement or []:
+            try:
+                replacements.append(json.loads(raw))
+            except ValueError:
+                print("REFUSED: a replacement is not JSON")
+                return 2
+        if audit.unsafe_text(replacements):
+            print("REFUSED: a replacement holds text that cannot be used")
+            return 2
+        reason = (args.reason or "").strip()
+        if not args.ruling or not reason or len(reason) > 2000:
+            print("REFUSED: a correction needs a ruling and a reason")
+            return 2
+        record = {
+            **common,
+            "record_type": "correction",
+            "binding": audit.expected_input_binding(basis),
+            "method_version": audit.AUDIT_METHOD_VERSION,
+            "action": action,
+            "ruling": args.ruling,
+            "targets": list(args.target or []),
+            "replacements": replacements,
+            "reason": reason,
+            "reviewer": reviewer,
+            "timestamp": now,
+        }
+    if action != "begin":
+        problems = audit.record_problems(record)
+        if problems:
+            print("REFUSED: the record is incomplete or not valid: " + ", ".join(problems))
+            return 2
+    after = audit.check_audit([*records, record], basis)
+    # A correction made after a sign-off leaves that sign-off out of date, which is the intended way to reopen a
+    # signed audit. Anything else that would be rejected is refused before it is written.
+    reopening = after.status == "rejected_stale" and set(after.stale_fields) <= REOPEN_FIELDS and not after.problems
+    if (after.status.startswith("rejected") and not reopening) or (action == "signoff" and after.status != "complete"):
+        print("REFUSED: the ledger would be rejected: " + ", ".join([*after.problems, *after.stale_fields]))
+        return 2
+    outcome = _append_private(candidate, (json.dumps(record, sort_keys=True) + "\n").encode())
+    if outcome != APPENDED:
+        print(_append_refusal(outcome, "record"))
+        return 1
+    print(f"recorded {record['record_type']} {record['record_id']} (line {record['seq']}); audit is {after.status}")
+    return 0
+
+
+class _QuietParser(argparse.ArgumentParser):
+    """argparse quotes the rejected value in its errors. This keeps the usage line and drops the message."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(2, "REFUSED: invalid command line arguments\n")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m evaluator.score", description=__doc__.splitlines()[0])
+    parser = _QuietParser(prog="python -m evaluator.score", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run")
     r.add_argument("--records", nargs="+", required=True)
@@ -514,6 +1018,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     w.add_argument("--other-claim-what", default=None)
     w.add_argument("--amounts-to", default=None)
     w.add_argument("--reason", required=True)
+    a = sub.add_parser("audit")
+    a.add_argument("--ledger", required=True)
+    a.add_argument("--packets", required=True)
+    a.add_argument("--attempt", required=True)
+    a.add_argument("--action", required=True, choices=["status", "begin", *audit.FINDINGS, "signoff"])
+    a.add_argument("--reviewer", default=None)
+    a.add_argument("--ruling", default=None)
+    a.add_argument("--target", nargs="*", default=None)
+    a.add_argument("--replacement", action="append", default=None)
+    a.add_argument("--reason", default=None)
     d = sub.add_parser("decide")
     d.add_argument("--decisions", required=True)
     d.add_argument("--kind", choices=["citation"], required=True)
@@ -522,11 +1036,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     d.add_argument("--ruling", required=True)
     d.add_argument("--reason", required=True)
     d.add_argument("--supersedes", default=None)
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # A null byte would make a later filesystem call raise with the path in the traceback.
+    if audit.unsafe_text(raw_argv) or any("\x00" in value for value in raw_argv):
+        print("REFUSED: an argument holds text that cannot be used")
+        return 2
+    args = parser.parse_args(raw_argv)
+    if audit.unsafe_text({k: v for k, v in vars(args).items() if isinstance(v, str | list)}):
+        print("REFUSED: an argument holds text that cannot be used")
+        return 2
     try:
-        return {"run": run, "rule": rule, "decide": decide}[args.command](args)
+        return {"run": run, "rule": rule, "audit": audit_record, "decide": decide}[args.command](args)
     except (sr.ScoreError, EvaluatorError) as exc:
         print(f"REFUSED: {exc}")
+        return 1
+    except (UnicodeError, RecursionError):
+        # A last guard: nothing from the offending input is printed.
+        print("REFUSED: some input holds text that cannot be used or is nested too deeply")
+        return 1
+    except OSError:
+        # For example a path too long to look up. The error text carries the path, so it is not printed.
+        print("REFUSED: a file or directory could not be accessed")
+        return 1
+    except Exception as exc:
+        # A record with the wrong shape can fail anywhere in scoring. The message and traceback can quote the
+        # input, so only the exception type and the line of code are reported, which is enough to find a bug.
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        where = f"{type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}"
+        print(f"REFUSED: unexpected input or internal error ({where})")
         return 1
 
 
