@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from evaluation.records import read_records
 from evaluation.selection import load_manifest
 from evaluator import score_records as sr
 from evaluator import score_review as review
@@ -681,3 +682,38 @@ def test_a_matching_fixture_id_keeps_a_run_verified() -> None:
     end["setup"]["fixture_id"] = "checkout-500s"
 
     assert scored(start, end)["comparison_status"] == "verified"
+
+
+def test_the_published_hash_and_the_parsed_records_are_the_same_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_sweep(tmp_path, "s1", [good_attempt(1, summary="first")])
+    first = path.read_bytes()
+    second = write_sweep(tmp_path / "other", "s1", [good_attempt(1, summary="second")]).read_bytes()
+    reads: list[int] = []
+    real = Path.read_bytes
+
+    def change_after_reading(target: Path) -> bytes:
+        data = real(target)
+        if target == path:
+            reads.append(1)
+            target.write_bytes(second if data == first else first)
+        return data
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", change_after_reading)
+        loaded = sr.load_sweeps([path], MANIFEST)
+
+    assert len(reads) == 1
+    assert loaded.files[0]["sha256"] == sr.digest(first) and loaded.files[0]["bytes"] == len(first)
+    assert loaded.attempts[0].finished["investigation"]["hypotheses"][0]["summary"] == "first"
+
+
+@pytest.mark.parametrize("tail", [b'{"seq": 9, "type": "x', b'{"a": "\xff'])
+def test_a_torn_final_record_is_still_skipped_by_both_readers(tmp_path: Path, tail: bytes) -> None:
+    path = write_sweep(tmp_path, "s1", [good_attempt(1)], finish=False)
+    whole = read_records(path)
+    path.write_bytes(path.read_bytes() + tail)
+
+    assert read_records(path) == whole
+    assert [a.attempt_id for a in sr.load_sweeps([path], MANIFEST).attempts] == [aid(1)]
