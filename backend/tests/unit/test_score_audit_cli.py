@@ -1372,7 +1372,10 @@ def test_the_scores_file_does_not_claim_an_audit(world: dict[str, Path]) -> None
     score(world, [attempt(1)])
     scores = json.loads(next(p for p in world["out"].iterdir() if p.name.endswith(".scores.json")).read_text())
 
-    assert "citation_audit" not in json.dumps(scores) and "audit_complete" not in json.dumps(scores)
+    assert scores["citation_audit"]["ledger"] == {"provided": False}
+    assert scores["attempts"][0]["citations"]["audit"]["status"] == "pending"
+    assert scores["attempts"][0]["citations"]["result"] is None
+    assert scores["summary"]["overall"]["citations"]["final"] is False
 
 
 # --- reference serialization --------------------------------------------------------------------------------------
