@@ -178,11 +178,11 @@ def _llm_call_detail(settings: Any, response: ProviderResponse, iteration: int) 
         detail["usage_known"] = response.usage_known
         detail["usage_lower_bound"] = response.usage_lower_bound
         detail["usage_raw"] = response.usage_raw
-        if not response.usage_known:
-            # Unknown is null, never zero: a zero here would be summed into
-            # token totals as if the call had cost nothing.
-            detail["prompt_tokens"] = None
-            detail["completion_tokens"] = None
+    if not response.usage_known:
+        # Unknown is null, never zero: a zero here would be summed into
+        # token totals as if the call had cost nothing.
+        detail["prompt_tokens"] = None
+        detail["completion_tokens"] = None
     return detail
 
 
