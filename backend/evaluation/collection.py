@@ -51,7 +51,7 @@ from evaluation.intake import intake_for
 from evaluation.records import VERSION_TAG, RecordWriter, failed_attempts  # noqa: F401
 from evaluation.selection import PlannedAttempt
 
-HARNESS_VERSION = "3"
+HARNESS_VERSION = "4"
 RETRY_PROVENANCE_VERSION = 1
 BASELINE_TICKS = 60
 FAULT_TICKS = 30
