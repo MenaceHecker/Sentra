@@ -80,7 +80,9 @@ def test_a_valid_sweep_loads_with_a_digest_and_every_attempt(tmp_path: Path) -> 
     loaded = sr.load_sweeps([path], MANIFEST)
 
     assert [a.attempt_id for a in loaded.attempts] == [aid(1), aid(2)]
-    assert loaded.files[0]["sha256"] == sr.digest(path.read_bytes()) and loaded.findings == []
+    assert loaded.files[0]["sha256"] == sr.digest(path.read_bytes())
+    # These records carry no retry provenance, which is reported for each attempt and is the only finding.
+    assert [f["code"] for f in loaded.findings] == ["retry_provenance_absent"] * 2
 
 
 def test_loading_never_changes_the_records_file(tmp_path: Path) -> None:
@@ -718,3 +720,22 @@ def test_a_torn_final_record_is_still_skipped_by_both_readers(tmp_path: Path, ta
 
     assert read_records(path) == whole
     assert [a.attempt_id for a in sr.load_sweeps([path], MANIFEST).attempts] == [aid(1)]
+
+
+@pytest.mark.parametrize(
+    ("block", "code"),
+    [
+        (None, "retry_provenance_absent"),
+        ({"version": 2, "coverage": "complete"}, "retry_provenance_unsupported"),
+        ({"version": 1, "coverage": "incomplete"}, "retry_provenance_incomplete"),
+        ("complete", "retry_provenance_invalid"),
+    ],
+)
+def test_retries_that_cannot_be_established_are_a_visible_finding(tmp_path: Path, block: Any, code: str) -> None:
+    start, end = good_attempt(1)
+    if block is not None:
+        end["investigation"]["retry_provenance"] = block
+
+    loaded = sr.load_sweeps([write_sweep(tmp_path, "s1", [(start, end)])], MANIFEST)
+
+    assert [f["code"] for f in loaded.findings] == [code]

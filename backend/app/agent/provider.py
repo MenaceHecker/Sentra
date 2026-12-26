@@ -34,8 +34,8 @@ class PreflightError(Exception):
 
 
 # What the client that is about to send a request was actually set to do, read from the client object itself.
-# Recorded per call so a run can show whether the SDK could have repeated a request on its own. Only the Claude
-# adapter reports it; a call with nothing here has unknown retry behaviour.
+# Recorded per call so a run can show whether the SDK could have repeated a request on its own. The Claude and
+# Gemini adapters report it; a call with nothing here has unknown retry behaviour.
 _client_evidence: ContextVar[dict[str, Any] | None] = ContextVar("client_evidence", default=None)
 
 
@@ -238,6 +238,35 @@ def _build_gemini_contents(messages: list[dict]) -> tuple[str | None, list[Any]]
     return system_instruction, contents
 
 
+def _gemini_retry_limit(client: Any) -> int | None:
+    """How many times this client would resend a request, read from the client that will actually send it.
+
+    A number is given only when nothing under the SDK's retry policy can resend: redirects are not followed
+    and every HTTP transport is the stock one with connection retries off. None means that cannot be told,
+    including when the SDK's internals are not the shape we know, or the client sends through Vertex or
+    google-auth, which can resend on its own to refresh credentials.
+    """
+    try:
+        import httpx
+        import tenacity
+
+        api = client._api_client
+        stop = api._retry.stop
+        if api.vertexai or api._use_google_auth_sync() or type(stop) is not tenacity.stop_after_attempt:
+            return None
+        http = api._httpx_client
+        if http.follow_redirects is not False:
+            return None
+        # Mounts are the per-address transports (proxies). A None entry falls back to the default one.
+        for transport in (http._transport, *(t for t in http._mounts.values() if t is not None)):
+            if type(transport) is not httpx.HTTPTransport or transport._pool._retries != 0:
+                return None
+        attempts = stop.max_attempt_number
+        return attempts - 1 if type(attempts) is int and attempts >= 1 else None
+    except Exception:
+        return None
+
+
 def call_gemini(
     messages: list[dict],
     tool_schemas: list[dict],
@@ -245,38 +274,53 @@ def call_gemini(
     model: str | None = None,
 ) -> ProviderResponse:
     """Call Gemini with tool-calling enabled."""
-    from google import genai
-    from google.genai import types
-
     settings = get_settings()
-    client = genai.Client(
-        api_key=settings.gemini_api_key,
-        http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),  # one attempt, no retries
-    )
-    model = model or settings.gemini_model
+    # As with Claude: a failure up to the request itself sent nothing, so it is not a model call.
+    try:
+        from google import genai
+        from google.genai import types
 
-    system_instruction, contents = _build_gemini_contents(messages)
+        client = genai.Client(
+            api_key=settings.gemini_api_key,
+            # One attempt, and no following redirects, which would send the request a second time.
+            http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=1), client_args={"follow_redirects": False}
+            ),
+        )
+        model = model or settings.gemini_model
 
-    config_kwargs: dict[str, Any] = {}
-    if system_instruction:
-        config_kwargs["system_instruction"] = system_instruction
-    if tool_schemas:
-        declarations = [
-            types.FunctionDeclaration(
-                name=schema["name"],
-                description=schema["description"],
-                parameters_json_schema=schema["parameters"],
-            )
-            for schema in tool_schemas
-        ]
-        config_kwargs["tools"] = [types.Tool(function_declarations=declarations)]
+        system_instruction, contents = _build_gemini_contents(messages)
+
+        config_kwargs: dict[str, Any] = {}
+        if system_instruction:
+            config_kwargs["system_instruction"] = system_instruction
+        if tool_schemas:
+            declarations = [
+                types.FunctionDeclaration(
+                    name=schema["name"],
+                    description=schema["description"],
+                    parameters_json_schema=schema["parameters"],
+                )
+                for schema in tool_schemas
+            ]
+            config_kwargs["tools"] = [types.Tool(function_declarations=declarations)]
+        config = types.GenerateContentConfig(**config_kwargs)
+    except PreflightError:
+        raise
+    except Exception as exc:
+        raise PreflightError(f"could not prepare the Gemini request: {exc}") from exc
 
     logger.debug("LLM request | model=%s messages=%d tools=%d", model, len(contents), len(tool_schemas))
-    response = client.models.generate_content(
-        model=model,
-        contents=contents,
-        config=types.GenerateContentConfig(**config_kwargs),
+    # Recorded before sending, so a rate limit or API error still carries it.
+    _client_evidence.set(
+        {
+            "provider": "gemini",
+            "sdk": "google-genai",
+            "sdk_version": getattr(genai, "__version__", None),
+            "max_retries": _gemini_retry_limit(client),
+        }
     )
+    response = client.models.generate_content(model=model, contents=contents, config=config)
 
     candidate = response.candidates[0] if response.candidates else None
     parts = candidate.content.parts if candidate and candidate.content and candidate.content.parts else []
