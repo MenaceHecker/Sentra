@@ -4,6 +4,7 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.ingestion.locking import AdvisoryLock, engine_of
 from app.ingestion.sim_client import SimSystemClientProtocol
 from app.models import Deploy, LogEntry, MetricPoint, Service
 
@@ -79,7 +80,9 @@ def ingest_deploys(db: Session, client: SimSystemClientProtocol, service: Servic
     return inserted
 
 
-def run_ingestion_cycle(db: Session, client: SimSystemClientProtocol) -> dict[str, int]:
+def ingest_services(db: Session, client: SimSystemClientProtocol) -> dict[str, int]:
+    """Fetches and stages one cycle for every service. Does not commit and does
+    not take the ingestion lock: the caller owns both."""
     counts = {"logs": 0, "metrics": 0, "deploys": 0}
 
     for service in db.scalars(select(Service)).all():
@@ -87,5 +90,21 @@ def run_ingestion_cycle(db: Session, client: SimSystemClientProtocol) -> dict[st
         counts["metrics"] += ingest_metrics(db, client, service)
         counts["deploys"] += ingest_deploys(db, client, service)
 
-    db.commit()
     return counts
+
+
+def run_ingestion_cycle(db: Session, client: SimSystemClientProtocol) -> dict[str, int]:
+    """One ordinary (demo) ingestion cycle.
+
+    The shared advisory lock is taken before anything is fetched and held
+    through the commit or rollback, so a cycle can't interleave with an
+    evaluation setup. Behaviour is otherwise the same as before.
+    """
+    with AdvisoryLock(engine_of(db.get_bind())):
+        try:
+            counts = ingest_services(db, client)
+            db.commit()
+            return counts
+        except BaseException:
+            db.rollback()
+            raise

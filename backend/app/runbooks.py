@@ -2,10 +2,18 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.embeddings import EmbeddingProvider
 from app.models import RunbookChunk, RunbookDocument
 
 RUNBOOKS_DIR = Path(__file__).resolve().parent.parent / "runbooks"
+# The demo runbooks spell out known issues, symptom by symptom and cause by
+# cause, for the seeded scenarios. In evaluation mode that would hand the
+# model the diagnosis, so evaluation reads this generic corpus instead: the
+# same services, dependencies, normal ranges and a triage approach, with no
+# scenario-specific known issues. It is one corpus for every scenario and
+# every mode, so it cannot favour any of them.
+EVALUATION_RUNBOOKS_DIR = Path(__file__).resolve().parent.parent / "evaluation_runbooks"
 CHUNK_SIZE_LINES = 20
 
 
@@ -65,7 +73,31 @@ def ingest_runbook_file(db: Session, embedding_provider: EmbeddingProvider, path
     return document
 
 
+def active_runbooks_dir() -> Path:
+    """The demo runbooks normally, the generic evaluation corpus in evaluation mode."""
+    return EVALUATION_RUNBOOKS_DIR if get_settings().evaluation_mode else RUNBOOKS_DIR
+
+
 def ingest_all_runbooks(db: Session, embedding_provider: EmbeddingProvider) -> list[RunbookDocument]:
-    if not RUNBOOKS_DIR.exists():
+    evaluation = get_settings().evaluation_mode
+    directory = active_runbooks_dir()
+    if not directory.exists():
+        if evaluation:
+            # Falling back to nothing would leave whatever runbooks the
+            # database already has, which may be the scenario-specific ones.
+            raise RuntimeError("evaluation mode needs the generic evaluation runbook corpus, and it is missing")
         return []
-    return [ingest_runbook_file(db, embedding_provider, path) for path in sorted(RUNBOOKS_DIR.glob("*.md"))]
+
+    documents = [ingest_runbook_file(db, embedding_provider, path) for path in sorted(directory.glob("*.md"))]
+
+    if evaluation:
+        # A dedicated evaluation database should hold only the generic corpus.
+        # Drop any other runbook left behind, such as one ingested earlier
+        # from the demo directory under a different title.
+        keep = {document.title for document in documents}
+        for stale in db.query(RunbookDocument).filter(RunbookDocument.title.notin_(keep)).all():
+            db.query(RunbookChunk).filter(RunbookChunk.document_id == stale.id).delete()
+            db.delete(stale)
+        db.commit()
+
+    return documents

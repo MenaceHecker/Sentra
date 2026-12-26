@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -44,9 +45,16 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.agent.budget import MODEL_CALL_CEILING, BudgetExhausted, ModelCallBudget
 from app.agent.context import format_tool_result_for_context
 from app.agent.prompts import build_initial_messages, build_tool_schemas
-from app.agent.provider import ProviderResponse, call_llm
+from app.agent.provider import (
+    PreflightError,
+    ProviderResponse,
+    call_llm,
+    client_evidence,
+    reset_client_evidence,
+)
 from app.audit import write_audit, write_status_change
 from app.config import get_settings
 from app.models import Evidence, Hypothesis, HypothesisCitation, Incident, ToolCall
@@ -56,7 +64,8 @@ logger = logging.getLogger(__name__)
 
 # Safety cap: the model will never make more than this many tool calls in a
 # single investigation.  Prevents runaway loops and cost explosions.
-MAX_TOOL_ITERATIONS = 15
+# One model call per iteration, so the loop can use the whole shared ceiling and no more.
+MAX_TOOL_ITERATIONS = MODEL_CALL_CEILING
 
 
 # ---------------------------------------------------------------------------
@@ -143,9 +152,58 @@ def _parse_final_response(text: str) -> dict[str, Any]:
     return result
 
 
+def _llm_call_detail(settings: Any, response: ProviderResponse, iteration: int) -> dict[str, Any]:
+    """Audit detail for one model call.
+
+    Providers that report which model answered (and the full usage split)
+    are recorded as reported; the others keep the original settings-based
+    fields, so existing audit entries and their readers don't change.
+    """
+    provider = response.provider or settings.llm_provider
+    if response.model:
+        model = response.model
+    elif settings.llm_provider.lower() == "gemini":
+        model = settings.gemini_model
+    else:
+        model = settings.llm_model
+    detail: dict[str, Any] = {
+        "iteration": iteration,
+        "provider": provider,
+        "model": model,
+        "prompt_tokens": response.prompt_tokens,
+        "completion_tokens": response.completion_tokens,
+    }
+    if response.provider:
+        detail["finish_reason"] = response.finish_reason
+        detail["usage_known"] = response.usage_known
+        detail["usage_lower_bound"] = response.usage_lower_bound
+        detail["usage_raw"] = response.usage_raw
+        if not response.usage_known:
+            # Unknown is null, never zero: a zero here would be summed into
+            # token totals as if the call had cost nothing.
+            detail["prompt_tokens"] = None
+            detail["completion_tokens"] = None
+    return detail
+
+
 # ---------------------------------------------------------------------------
 # Evidence helpers
 # ---------------------------------------------------------------------------
+
+
+def _provenance(settings: Any, invocation_id: str) -> dict[str, Any]:
+    """Retry provenance for one `llm_attempt` row, in evaluation mode only."""
+    if not settings.evaluation_mode:
+        return {}
+    return {
+        "provenance": {
+            "invocation_id": invocation_id,
+            "scheduler": "fail_stop_loop",
+            "scheduler_version": 1,
+            "retry": {"classification": "not_retry", "of": None},
+            "client": client_evidence(),
+        }
+    }
 
 
 def _save_evidence(
@@ -216,6 +274,7 @@ def _summarise_tool_output(tool_name: str, output: dict[str, Any]) -> str:
 def run_investigation(
     db: Session,
     incident: Incident,
+    budget: ModelCallBudget | None = None,
 ) -> Generator[InvestigationEvent, None, None]:
     """Run the full investigation loop for an incident.
 
@@ -229,6 +288,7 @@ def run_investigation(
     """
     settings = get_settings()
     incident_id = incident.id
+    budget = budget if budget is not None else ModelCallBudget()
     logger.info("Investigation started | incident_id=%s", incident_id)
 
     # Update incident status
@@ -252,18 +312,117 @@ def run_investigation(
 
     # Tool-call loop --------------------------------------------------------
     iterations = 0
+    finished = False  # True only when the model stopped asking for tools
     while iterations < MAX_TOOL_ITERATIONS:
         iterations += 1
 
+        # Identifies this invocation in evaluation records. This loop stops at the first failure and never
+        # repeats a call, so it classifies each one as not a retry. A new identity is made for every pass.
+        invocation_id = uuid.uuid4().hex
+        reset_client_evidence()
+
+        # Every model call is counted against the ceiling, retries and failures included. At the ceiling the
+        # call is refused before it is sent, and the investigation ends as a failure, never as a result.
+        try:
+            attempt_no = budget.begin()
+        except BudgetExhausted as exc:
+            write_audit(
+                db,
+                incident_id,
+                "system",
+                "llm_attempt",
+                {
+                    "attempt_no": budget.sent + 1,
+                    "outcome": "budget_exhausted",
+                    "counted": False,
+                    "ceiling": budget.ceiling,
+                    **_provenance(settings, invocation_id),
+                },
+            )
+            write_audit(db, incident_id, "system", "llm_error", {"message": str(exc), "kind": "budget_exhausted"})
+            incident.status = "investigating"
+            db.commit()
+            yield ErrorEvent(message=f"LLM error: {exc}")
+            return
+
+        if settings.evaluation_mode:
+            # The exact context handed to the model for this attempt, written before the call so that it
+            # exists even if the call never returns.
+            write_audit(
+                db,
+                incident_id,
+                "system",
+                "llm_request",
+                {"attempt_no": attempt_no, "messages": messages, "tool_schemas": tool_schemas},
+            )
+            db.commit()
+
+        started = time.monotonic()
         try:
             response: ProviderResponse = call_llm(messages, tool_schemas)
+        except PreflightError as exc:
+            budget.refund_preflight()
+            logger.warning("LLM request not sent | incident_id=%s", incident_id)
+            write_audit(
+                db,
+                incident_id,
+                "system",
+                "llm_attempt",
+                {
+                    "attempt_no": attempt_no,
+                    "outcome": "preflight_error",
+                    "counted": False,
+                    "ceiling": budget.ceiling,
+                    **_provenance(settings, invocation_id),
+                },
+            )
+            write_audit(
+                db,
+                incident_id,
+                "system",
+                "llm_error",
+                {"message": str(exc), "kind": "preflight", "iteration": iterations},
+            )
+            incident.status = "investigating"
+            db.commit()
+            yield ErrorEvent(message=f"LLM error: {exc}")
+            return
         except Exception as exc:
             logger.exception("LLM call failed | incident_id=%s", incident_id)
+            write_audit(
+                db,
+                incident_id,
+                "system",
+                "llm_attempt",
+                {
+                    "attempt_no": attempt_no,
+                    "outcome": "api_error",
+                    "counted": True,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    "ceiling": budget.ceiling,
+                    **_provenance(settings, invocation_id),
+                },
+            )
             write_audit(db, incident_id, "system", "llm_error", {"message": str(exc), "iteration": iterations})
             incident.status = "investigating"  # leave open for retry
             db.commit()
             yield ErrorEvent(message=f"LLM error: {exc}")
             return
+        write_audit(
+            db,
+            incident_id,
+            "system",
+            "llm_attempt",
+            {
+                "attempt_no": attempt_no,
+                "outcome": "unusable" if response.error_kind else "ok",
+                "counted": True,
+                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                "error_kind": response.error_kind,
+                "ceiling": budget.ceiling,
+                **_provenance(settings, invocation_id),
+            },
+        )
 
         # Recorded per call, not just totalled at the end, so the audit log
         # alone (same place every other per-turn fact lives) is enough to
@@ -275,17 +434,35 @@ def run_investigation(
             incident_id,
             "system",
             "llm_call",
-            {
-                "iteration": iterations,
-                "provider": settings.llm_provider,
-                "model": settings.gemini_model if settings.llm_provider.lower() == "gemini" else settings.llm_model,
-                "prompt_tokens": response.prompt_tokens,
-                "completion_tokens": response.completion_tokens,
-            },
+            {**_llm_call_detail(settings, response, iterations), "attempt_no": attempt_no},
         )
+
+        # An unusable response (refusal, truncation, empty output, malformed
+        # tool arguments) ends the investigation here, with the usage above
+        # already recorded. It must never fall through to be parsed as a
+        # final hypothesis.
+        if response.error_kind:
+            logger.warning(
+                "LLM response unusable | incident_id=%s kind=%s message=%s",
+                incident_id,
+                response.error_kind,
+                response.error,
+            )
+            write_audit(
+                db,
+                incident_id,
+                "system",
+                "llm_error",
+                {"message": response.error, "kind": response.error_kind, "iteration": iterations},
+            )
+            incident.status = "investigating"  # leave open for retry
+            db.commit()
+            yield ErrorEvent(message=f"LLM error: {response.error}")
+            return
 
         # No tool calls → model is done, go to hypothesis parsing
         if not response.tool_calls:
+            finished = True
             break
 
         # Process each tool call the model requested for this LLM turn.
@@ -347,6 +524,7 @@ def run_investigation(
                 "system",
                 "tool_call",
                 {
+                    "attempt_no": attempt_no,  # the model call that asked for it
                     "tool_call_id": str(tool_call_row.id),
                     "tool_name": tc_req.name,
                     "tool_input": tc_req.arguments,
@@ -411,6 +589,21 @@ def run_investigation(
                 }
             )
 
+    # The loop ran out of iterations while the model was still asking for tools. Whatever text came with
+    # that last request is not a final answer, so this is a failure and never a hypothesis.
+    if not finished:
+        write_audit(
+            db,
+            incident_id,
+            "system",
+            "llm_error",
+            {"message": f"iteration limit of {MAX_TOOL_ITERATIONS} reached", "kind": "iteration_limit"},
+        )
+        incident.status = "investigating"
+        db.commit()
+        yield ErrorEvent(message=f"LLM error: iteration limit of {MAX_TOOL_ITERATIONS} reached without a final answer")
+        return
+
     # Hypothesis parsing ----------------------------------------------------
     final_text = response.content or ""
 
@@ -456,6 +649,9 @@ def run_investigation(
             "reasoning": parsed["reasoning"],
             "evidence_count": len(all_evidence),
             "proposed_action_ids": [str(tc.id) for tc in proposed_tool_calls],
+            # True only when the model actually wrote a CONFIDENCE line; the stored value defaults to "low".
+            "confidence_stated": bool(re.search(r"CONFIDENCE:\s*(low|medium|high)", final_text, re.IGNORECASE)),
+            **({"final_text": final_text} if settings.evaluation_mode else {}),
         },
     )
     write_status_change(db, incident_id, "system", old_status, incident.status)

@@ -1,0 +1,25 @@
+{
+  "manifest_version": 1,
+  "membership_status": "frozen",
+  "membership_frozen_on": "2026-12-18",
+  "change_rule": "Any change to membership or split needs a new manifest_version and a decision-log entry before any agent run uses it.",
+  "title_note": "Titles of the nine new entries use one uniform scheme and say nothing about split or content. Agent-facing intake titles are specified in docs/scenario-design.md for development scenarios and authored by a human for held-back ones.",
+  "split_values": ["development", "held_back"],
+  "scenarios": [
+    {"id": "checkout-500s", "title": null, "split": "development", "origin": "existing", "authoring_status": "implemented"},
+    {"id": "payments-timeout", "title": null, "split": "development", "origin": "existing", "authoring_status": "implemented"},
+    {"id": "inventory-oom", "title": null, "split": "development", "origin": "existing", "authoring_status": "implemented"},
+    {"id": "checkout-slow-carrier", "title": null, "split": "development", "origin": "existing", "authoring_status": "implemented"},
+    {"id": "payments-bad-credentials", "title": null, "split": "development", "origin": "existing", "authoring_status": "implemented"},
+    {"id": "inventory-db-lock", "title": null, "split": "development", "origin": "existing", "authoring_status": "implemented"},
+    {"id": "sx-n02", "title": "Incident report 2", "split": "development", "origin": "new", "authoring_status": "design_drafted"},
+    {"id": "sx-n04", "title": "Incident report 4", "split": "development", "origin": "new", "authoring_status": "design_drafted"},
+    {"id": "sx-n07", "title": "Incident report 7", "split": "development", "origin": "new", "authoring_status": "design_drafted"},
+    {"id": "sx-n09", "title": "Incident report 9", "split": "development", "origin": "new", "authoring_status": "design_drafted"},
+    {"id": "sx-n01", "title": "Incident report 1", "split": "held_back", "origin": "new", "authoring_status": "unspecified"},
+    {"id": "sx-n03", "title": "Incident report 3", "split": "held_back", "origin": "new", "authoring_status": "unspecified"},
+    {"id": "sx-n05", "title": "Incident report 5", "split": "held_back", "origin": "new", "authoring_status": "unspecified"},
+    {"id": "sx-n06", "title": "Incident report 6", "split": "held_back", "origin": "new", "authoring_status": "unspecified"},
+    {"id": "sx-n08", "title": "Incident report 8", "split": "held_back", "origin": "new", "authoring_status": "unspecified"}
+  ]
+}

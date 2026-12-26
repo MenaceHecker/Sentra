@@ -4,6 +4,7 @@ from datetime import datetime
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -185,3 +186,30 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(255), nullable=False)
     detail_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class EvaluationState(Base):
+    """Metadata for the one current evaluation telemetry batch.
+
+    Evaluation telemetry (logs, metrics, deploys) is exclusive: the tables
+    hold one batch at a time, and this single row says which simulator setup
+    that batch came from and whether it is safe to investigate against. The
+    id check keeps it to one row. Historical investigation records
+    (incidents, evidence, tool calls, hypotheses, audit) are not tied to it
+    and are never touched by it.
+    """
+
+    __tablename__ = "evaluation_state"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_evaluation_state_single_row"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)  # the simulator's setup generation
+    baseline_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    reference_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ready: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    invalidated_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

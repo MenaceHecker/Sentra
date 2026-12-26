@@ -16,6 +16,40 @@ class SimSystemClientProtocol(Protocol):
     def get_deploys(self, service: str) -> list[dict[str, Any]]: ...
 
 
+class SimulatorSetupError(RuntimeError):
+    """The simulator did not confirm an evaluation setup or status request.
+
+    Raised for anything but an exact HTTP 200, including other 2xx codes, so a
+    proxy or a changed contract can't pass for a completed setup.
+    """
+
+
+class SimEvalClientProtocol(SimSystemClientProtocol, Protocol):
+    """What evaluation ingestion needs on top of the ordinary client: the
+    simulator's generation and readiness, so ingestion can refuse to run
+    against a setup it did not expect."""
+
+    def get_eval_status(self) -> dict[str, Any]: ...
+
+
+class SimSetupClientProtocol(SimEvalClientProtocol, Protocol):
+    """What the setup orchestration needs: everything evaluation ingestion
+    needs, plus the simulator's setup call. The real client raises
+    SimulatorSetupError for anything but an exact 200 with ready true."""
+
+    def eval_setup(
+        self,
+        *,
+        seed: int,
+        reference_time: datetime,
+        baseline_ticks: int = ...,
+        tick_interval_seconds: float = ...,
+        deploys_per_service: int = ...,
+        freeze_clock: bool = ...,
+        fixture_id: str | None = ...,
+    ) -> dict[str, Any]: ...
+
+
 class SimSystemClient:
     """Thin sync HTTP client over the simulated system's API. Kept
     deliberately simple and synchronous so the ingestion pipeline is easy
@@ -71,6 +105,59 @@ class SimSystemClient:
         the simulated system directly."""
         response = self._client.post(f"/scenarios/{scenario_id}/inject")
         response.raise_for_status()
+        return response.json()
+
+    def eval_setup(
+        self,
+        *,
+        seed: int,
+        reference_time: datetime,
+        baseline_ticks: int = 30,
+        tick_interval_seconds: float = 2.0,
+        deploys_per_service: int = 6,
+        freeze_clock: bool = False,
+        fixture_id: str | None = None,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """Asks the simulator to restore a seeded baseline (harness only).
+
+        Success is exactly HTTP 200 with ready true. Any other status, or a
+        200 that does not say ready, raises SimulatorSetupError, and the
+        caller must stop.
+        """
+        body = {
+            "seed": seed,
+            "reference_time": reference_time.isoformat(),
+            "baseline_ticks": baseline_ticks,
+            "tick_interval_seconds": tick_interval_seconds,
+            "deploys_per_service": deploys_per_service,
+            "freeze_clock": freeze_clock,
+        }
+        if fixture_id is not None:
+            body["fixture_id"] = fixture_id
+        response = self._client.post("/eval/setup", json=body, headers=self._eval_headers(token))
+        payload = self._exact_200(response, "setup")
+        if payload.get("ready") is not True:
+            raise SimulatorSetupError("simulator setup answered 200 but did not report ready")
+        return payload
+
+    def get_eval_status(self, token: str | None = None) -> dict[str, Any]:
+        response = self._client.get("/eval/status", headers=self._eval_headers(token))
+        return self._exact_200(response, "status")
+
+    def eval_tick(self, count: int = 1, token: str | None = None) -> dict[str, Any]:
+        response = self._client.post("/eval/tick", json={"count": count}, headers=self._eval_headers(token))
+        return self._exact_200(response, "tick")
+
+    @staticmethod
+    def _eval_headers(token: str | None) -> dict[str, str]:
+        credential = token if token is not None else get_settings().sim_eval_setup_token
+        return {"X-Eval-Setup-Token": credential}
+
+    @staticmethod
+    def _exact_200(response: httpx.Response, what: str) -> dict[str, Any]:
+        if response.status_code != 200:
+            raise SimulatorSetupError(f"simulator {what} returned HTTP {response.status_code}, expected exactly 200")
         return response.json()
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
