@@ -44,7 +44,8 @@ def scripted(monkeypatch: pytest.MonkeyPatch, steps: list[Any]) -> list[int]:
 
 def audit(db: Session, incident_id: Any, action: str) -> list[dict[str, Any]]:
     rows = db.scalars(select(AuditLog).where(AuditLog.incident_id == incident_id, AuditLog.action == action))
-    return [json.loads(r.detail_json) for r in rows]
+    # The query has no order and rows from one transaction share a timestamp, so sort by attempt number.
+    return sorted((json.loads(r.detail_json) for r in rows), key=lambda d: d.get("attempt_no") or 0)
 
 
 @pytest.fixture
