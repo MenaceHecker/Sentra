@@ -145,6 +145,12 @@ class SimSystemClient:
         response = self._client.get("/eval/status", headers=self._eval_headers(token))
         return self._exact_200(response, "status")
 
+    def get_eval_readiness(self, *, fixture_ids: list[str], generated_ids: list[str]) -> dict[str, Any]:
+        """Read only: whether the simulator could set up each of these scenarios (harness preflight)."""
+        params = {"fixture_id": fixture_ids, "generated_id": generated_ids}
+        response = self._client.get("/eval/readiness", params=params, headers=self._eval_headers(None))
+        return self._exact_200(response, "readiness")
+
     def eval_tick(self, count: int = 1, token: str | None = None) -> dict[str, Any]:
         response = self._client.post("/eval/tick", json={"count": count}, headers=self._eval_headers(token))
         return self._exact_200(response, "tick")
