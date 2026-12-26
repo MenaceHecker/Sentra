@@ -6,6 +6,10 @@ import os
 # dev database at TestClient startup.
 os.environ.setdefault("ENABLE_BACKGROUND_JOBS", "false")
 
+# Assigned, not defaulted: a .env set up for benchmark runs turns evaluation mode on, and tests that need it
+# switch it on themselves.
+os.environ["EVALUATION_MODE"] = "false"
+
 from collections.abc import Callable, Generator  # noqa: E402
 
 import app.models  # noqa: E402,F401 -- registers every table on Base.metadata before create_all

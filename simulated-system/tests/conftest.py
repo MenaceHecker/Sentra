@@ -4,6 +4,10 @@ import os
 # tick immediately (see app/main.py), which is all tests rely on.
 os.environ.setdefault("TICK_INTERVAL_SECONDS", "999")
 
+# Assigned, not defaulted: a .env set up for benchmark runs turns evaluation mode on, and tests that need it
+# switch it on themselves.
+os.environ["EVALUATION_MODE"] = "false"
+
 import random  # noqa: E402
 from collections.abc import Generator  # noqa: E402
 
