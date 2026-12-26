@@ -32,7 +32,7 @@ def reply(text: str | None = TEXT, *, usage: dict[str, int] | None = None, finis
     )
 
 
-BOTH = {"prompt_token_count": 12, "candidates_token_count": 3}
+BOTH = {"prompt_token_count": 12, "candidates_token_count": 3, "total_token_count": 15}
 
 
 def use(monkeypatch: pytest.MonkeyPatch, outcome: Any) -> list[dict[str, Any]]:
@@ -72,7 +72,7 @@ def investigate(db: Session, incident: Incident) -> dict[str, list[dict[str, Any
     ("response", "known"),
     [
         (reply(usage=BOTH), (12, 3)),
-        (reply(usage={"prompt_token_count": 12, "candidates_token_count": 0}), (12, 0)),  # a reported zero stays
+        (reply(usage={**BOTH, "candidates_token_count": 0, "total_token_count": 12}), (12, 0)),  # a reported zero stays
         (reply(usage=None), (None, None)),
         (reply(usage={"prompt_token_count": 12}), (None, None)),
         (reply(usage={"candidates_token_count": 3}), (None, None)),
@@ -90,7 +90,12 @@ def test_a_call_records_its_model_and_only_the_usage_that_was_reported(
 ) -> None:
     use(monkeypatch, response)
 
-    (call,) = investigate(db_session, incident)["llm_call"]
+    rows = investigate(db_session, incident)
+
+    (call,) = rows["llm_call"]
+    # Only a normal stop with text is allowed to become a hypothesis.
+    candidates = response.candidates or []
+    assert ("hypothesis_generated" in rows) is bool(candidates and candidates[0].finish_reason.name == "STOP")
 
     assert (call["provider"], call["model"]) == ("gemini", MODEL)
     assert (call["prompt_tokens"], call["completion_tokens"]) == known
