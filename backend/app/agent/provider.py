@@ -251,18 +251,121 @@ GEMINI_GENERATION: dict[str, Any] = {
 }
 
 
-def _gemini_usage(usage: Any) -> tuple[int, int, dict[str, Any] | None, bool]:
-    """(prompt_tokens, completion_tokens, usage_raw, usage_known) from Gemini's usage metadata.
+def _gemini_usage(usage: Any) -> tuple[int, int, dict[str, Any] | None, bool, bool]:
+    """(prompt_tokens, output_tokens, raw split, known, lower_bound) from Gemini usage metadata.
 
-    usage_known is False unless both counts are there, so a missing count is recorded as unknown.
+    Gemini's candidates and thoughts counts are disjoint output components; total_token_count also includes
+    tool_use_prompt_token_count. The output total is exact when candidates and thoughts are both present, or
+    when thoughts are absent and the SDK reports total_token_count equal to prompt + candidates. Otherwise the
+    candidate count is only a lower bound, never an exact-looking output total.
     """
     if usage is None:
-        return 0, 0, None, False
+        return 0, 0, None, False, False
     prompt = usage.prompt_token_count
-    completion = usage.candidates_token_count
+    candidates = usage.candidates_token_count
+    thoughts = usage.thoughts_token_count
+    total = usage.total_token_count
     raw = usage.model_dump(mode="json", exclude_none=True) if hasattr(usage, "model_dump") else None
-    known = isinstance(prompt, int) and isinstance(completion, int)
-    return prompt or 0, completion or 0, raw, known
+    prompt_known = type(prompt) is int
+    candidates_known = type(candidates) is int
+    thoughts_known = type(thoughts) is int
+    # With no thoughts field, an equal reported total proves there were no unreported output categories.
+    no_thoughts_proven = (
+        thoughts is None and prompt_known and candidates_known and type(total) is int and total == prompt + candidates
+    )
+    known = prompt_known and candidates_known and (thoughts_known or no_thoughts_proven)
+    lower_bound = prompt_known and candidates_known and not known
+    output = candidates + thoughts if known and thoughts_known else (candidates if candidates_known else 0)
+    return prompt if prompt_known else 0, output, raw, known, lower_bound
+
+
+def _normalise_gemini_response(response: Any, model: str) -> ProviderResponse:
+    """Turn a Gemini response into a usable answer/tool turn or an explicit provider error."""
+    candidates = getattr(response, "candidates", None) or []
+    candidate = candidates[0] if candidates else None
+    finish = getattr(candidate, "finish_reason", None) if candidate else None
+    finish_name = getattr(finish, "name", str(finish) if finish is not None else "")
+    prompt_feedback = getattr(response, "prompt_feedback", None)
+    block_reason = getattr(prompt_feedback, "block_reason", None) if prompt_feedback else None
+    block_name = getattr(block_reason, "name", str(block_reason) if block_reason is not None else "")
+    usage = getattr(response, "usage_metadata", None)
+    prompt, output, raw, known, lower_bound = _gemini_usage(usage)
+    actual_model = getattr(response, "model_version", None) or model
+
+    def fail(kind: str, message: str) -> ProviderResponse:
+        return ProviderResponse(
+            content=None,
+            finish_reason=finish_name or "error",
+            prompt_tokens=prompt,
+            completion_tokens=output,
+            provider="gemini",
+            model=actual_model,
+            usage_raw=raw,
+            usage_known=known,
+            usage_lower_bound=lower_bound,
+            error_kind=kind,
+            error=message,
+        )
+
+    if block_name and block_name != "BLOCKED_REASON_UNSPECIFIED":
+        return fail("refusal", f"Gemini blocked the prompt: {block_name}")
+    if finish_name == "MAX_TOKENS":
+        return fail("truncated", "Gemini's response was cut off at the output token limit")
+    if finish_name in {
+        "SAFETY",
+        "IMAGE_SAFETY",
+        "RECITATION",
+        "SPII",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "MODEL_ARMOR",
+    }:
+        return fail("refusal", f"Gemini stopped the response: {finish_name}")
+    if finish_name in {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS"}:
+        return fail("malformed_tool_arguments", f"Gemini could not produce a valid tool call: {finish_name}")
+    # Only a normal stop is usable. A missing or unspecified reason does not show the answer is complete.
+    if finish_name != "STOP":
+        return fail("unsupported_stop_reason", f"Unsupported Gemini finish reason: {finish_name!r}")
+
+    parts = candidate.content.parts if candidate and candidate.content and candidate.content.parts else []
+    tool_calls: list[ToolCallRequest] = []
+    text_chunks: list[str] = []
+    for part in parts:
+        function_call = getattr(part, "function_call", None)
+        if function_call is not None:
+            name = getattr(function_call, "name", None)
+            call_id = getattr(function_call, "id", None)
+            args = getattr(function_call, "args", None)
+            # Every tool has a required argument, so a call without an arguments object is malformed. The id is
+            # optional in Gemini's API and one is made up below when it is left out.
+            if not isinstance(name, str) or not name or not isinstance(args, dict):
+                return fail("malformed_tool_arguments", "Gemini returned a malformed tool call")
+            provider_metadata = {"thought_signature": part.thought_signature} if part.thought_signature else None
+            tool_calls.append(
+                ToolCallRequest(
+                    id=call_id or str(uuid.uuid4()), name=name, arguments=args, provider_metadata=provider_metadata
+                )
+            )
+        elif not getattr(part, "thought", False):  # a thought summary is never part of the answer
+            text = getattr(part, "text", None)
+            if isinstance(text, str) and text:
+                text_chunks.append(text)
+    # Text that comes with tool calls is intermediate narration and must never be promoted to a final answer.
+    content = "\n".join(text_chunks) if text_chunks and not tool_calls else None
+    if not tool_calls and not (content and content.strip()):
+        return fail("empty_response", "Gemini returned no text and no tool calls")
+    return ProviderResponse(
+        content=content,
+        tool_calls=tool_calls,
+        finish_reason=finish_name,
+        prompt_tokens=prompt,
+        completion_tokens=output,
+        provider="gemini",
+        model=actual_model,
+        usage_raw=raw,
+        usage_known=known,
+        usage_lower_bound=lower_bound,
+    )
 
 
 def _gemini_retry_limit(client: Any) -> int | None:
@@ -349,37 +452,7 @@ def call_gemini(
     )
     response = client.models.generate_content(model=model, contents=contents, config=config)
 
-    candidate = response.candidates[0] if response.candidates else None
-    parts = candidate.content.parts if candidate and candidate.content and candidate.content.parts else []
-
-    tool_calls: list[ToolCallRequest] = []
-    text_chunks: list[str] = []
-    for part in parts:
-        if part.function_call is not None:
-            provider_metadata = {"thought_signature": part.thought_signature} if part.thought_signature else None
-            tool_calls.append(
-                ToolCallRequest(
-                    id=part.function_call.id or str(uuid.uuid4()),
-                    name=part.function_call.name or "",
-                    arguments=part.function_call.args or {},
-                    provider_metadata=provider_metadata,
-                )
-            )
-        elif part.text:
-            text_chunks.append(part.text)
-
-    prompt, completion, usage_raw, usage_known = _gemini_usage(response.usage_metadata)
-    return ProviderResponse(
-        content="\n".join(text_chunks) if text_chunks else None,
-        tool_calls=tool_calls,
-        finish_reason=str(candidate.finish_reason) if candidate and candidate.finish_reason else "stop",
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        provider="gemini",
-        model=getattr(response, "model_version", None) or model,
-        usage_raw=usage_raw,
-        usage_known=usage_known,
-    )
+    return _normalise_gemini_response(response, model)
 
 
 # ---------------------------------------------------------------------------
