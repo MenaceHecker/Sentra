@@ -26,7 +26,7 @@ from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "6"
+SCORER_VERSION = "7"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
@@ -140,9 +140,9 @@ def load_sweeps(paths: list[Path], manifest: dict[str, Any]) -> Loaded:
             else:
                 inv = finished[aid].get("investigation")
                 _, status, note = retry_accounting(inv if isinstance(inv, dict) else None)
-                if status == "invalid":
+                if status != "established":
                     loaded.findings.append(
-                        {"code": "retry_provenance_invalid", "attempt_id": aid, "file": number, "problem": note}
+                        {"code": f"retry_provenance_{status}", "attempt_id": aid, "file": number, "problem": note}
                     )
         plan = file_info.get("plan") or []
         have = {(a.scenario_id, a.repeat) for a in loaded.attempts if a.file_number == number}
@@ -510,7 +510,7 @@ RETRY_PROVENANCE_VERSION = 1
 # what Mode A runs. `scheduler_links` is the form a retrying scheduler must record; nothing emits it yet.
 RETRY_SCHEDULERS = {("fail_stop_loop", 1): False, ("scheduler_links", 1): True}
 # Client configurations shown not to repeat a request: provider, SDK and pinned version.
-NO_HIDDEN_RETRY_CLIENTS = {("anthropic", "anthropic", "2.23.0")}
+NO_HIDDEN_RETRY_CLIENTS = {("anthropic", "anthropic", "2.23.0"), ("gemini", "google-genai", "2.29.0")}
 _RETRY_TARGET_OUTCOMES = ("api_error", "unusable")
 
 
