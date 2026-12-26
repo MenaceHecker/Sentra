@@ -957,6 +957,100 @@ def test_a_real_claude_call_is_sent_once_and_recorded_with_its_retry_setting(
     assert score_records.retry_accounting(investigation)[:2] == (0, "established")
 
 
+def gemini_over(monkeypatch: pytest.MonkeyPatch, status: int | None) -> list[str]:
+    """The real adapter and SDK, with the stock transport answering `status`, or failing to connect when it
+    is None. Returns the requests sent."""
+    import httpx
+    from google import genai
+
+    sent: list[str] = []
+
+    def answer(_transport: Any, request: Any) -> Any:
+        sent.append(request.url.path)
+        if status is None:
+            raise httpx.ConnectError("refused", request=request)
+        part = {"text": GOOD_HYPOTHESIS}
+        body = {
+            "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1},
+        }
+        headers = {"location": "https://example.invalid/elsewhere"} if status == 307 else {}
+        error = {"error": {"code": status, "message": "x"}}
+        return httpx.Response(status, headers=headers, json=body if status == 200 else error)
+
+    real = genai.Client
+
+    def client(**kwargs: Any) -> Any:
+        return real(api_key="test", http_options=kwargs["http_options"])
+
+    # Patched on the class, so the client keeps its own real transport and only the network is replaced.
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer)
+    monkeypatch.setattr(genai, "Client", client)
+    monkeypatch.setattr(get_settings(), "llm_provider", "gemini")
+    return sent
+
+
+@pytest.mark.parametrize("status", [200, 307, 429, 500, None])
+def test_a_real_gemini_call_is_sent_once_and_recorded_with_its_retry_setting(
+    env: Harness, monkeypatch: pytest.MonkeyPatch, status: int | None
+) -> None:
+    from evaluator import score_records
+
+    sent = gemini_over(monkeypatch, status)
+
+    run_attempt(env, planned("checkout-500s"))
+
+    investigation = finished(env)[0]["investigation"]
+    assert len(sent) == 1
+    (only,) = investigation["model_calls"]
+    assert only["counted"] is True and only["outcome"] == ("ok" if status == 200 else "api_error")
+    assert only["provenance"]["client"] == {
+        "provider": "gemini",
+        "sdk": "google-genai",
+        "sdk_version": "2.29.0",
+        "max_retries": 0,
+    }
+    assert score_records.retry_accounting(investigation)[:2] == (0, "established")
+
+
+def test_the_gemini_retry_setting_is_read_from_the_client_that_sends() -> None:
+    import httpx
+    from app.agent.provider import _gemini_retry_limit
+    from google import genai
+    from google.genai import types
+
+    def built(attempts: int = 1, **client_args: Any) -> Any:
+        options = types.HttpOptions(
+            retry_options=types.HttpRetryOptions(attempts=attempts),
+            client_args={"follow_redirects": False, **client_args},
+        )
+        return genai.Client(api_key="test", http_options=options)
+
+    assert _gemini_retry_limit(built()) == 0
+    assert _gemini_retry_limit(built(3)) == 2
+    # Anything below the SDK's own policy that could resend means no number is claimed.
+    assert _gemini_retry_limit(built(follow_redirects=True)) is None
+    assert _gemini_retry_limit(built(transport=httpx.HTTPTransport(retries=2))) is None
+    assert _gemini_retry_limit(built(mounts={"all://": httpx.HTTPTransport(retries=1)})) is None
+    assert _gemini_retry_limit(built(transport=httpx.MockTransport(lambda _r: httpx.Response(200)))) is None
+    assert _gemini_retry_limit(object()) is None  # nothing to read, so nothing is claimed
+
+
+def test_a_gemini_request_that_cannot_be_prepared_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.agent import provider
+    from google import genai
+
+    def refuse(**_kwargs: Any) -> Any:
+        raise ValueError("no key")
+
+    monkeypatch.setattr(genai, "Client", refuse)
+    provider.reset_client_evidence()
+
+    with pytest.raises(provider.PreflightError):
+        provider.call_gemini([{"role": "user", "content": "x"}], [])
+    assert provider.client_evidence() is None
+
+
 def test_a_fake_model_leaves_retries_unknown(env: Harness, model: Model) -> None:
     from evaluator import score_records
 
