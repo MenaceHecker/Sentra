@@ -78,8 +78,7 @@ class ProviderResponse:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     # The fields below are only filled in by providers that report them (the
-    # Claude adapter today). Defaults keep the OpenAI and Gemini paths
-    # exactly as they were.
+    # Claude and Gemini adapters). usage_known is set by all three.
     #
     # provider/model: what actually answered, so the audit log records the
     # real model rather than whatever the settings say.
@@ -166,6 +165,9 @@ def call_openai(
         finish_reason=choice.finish_reason or "stop",
         prompt_tokens=usage.prompt_tokens if usage else 0,
         completion_tokens=usage.completion_tokens if usage else 0,
+        usage_known=usage is not None
+        and isinstance(usage.prompt_tokens, int)
+        and isinstance(usage.completion_tokens, int),
     )
 
 
@@ -238,6 +240,31 @@ def _build_gemini_contents(messages: list[dict]) -> tuple[str | None, list[Any]]
     return system_instruction, contents
 
 
+# The generation settings the benchmark asks Gemini for, used both to build the request and to record the run,
+# so the two cannot drift. None means the setting is not sent and the API's own default applies.
+GEMINI_GENERATION: dict[str, Any] = {
+    "temperature": None,
+    "top_p": None,
+    "top_k": None,
+    "max_output_tokens": None,
+    "thinking_config": None,
+}
+
+
+def _gemini_usage(usage: Any) -> tuple[int, int, dict[str, Any] | None, bool]:
+    """(prompt_tokens, completion_tokens, usage_raw, usage_known) from Gemini's usage metadata.
+
+    usage_known is False unless both counts are there, so a missing count is recorded as unknown.
+    """
+    if usage is None:
+        return 0, 0, None, False
+    prompt = usage.prompt_token_count
+    completion = usage.candidates_token_count
+    raw = usage.model_dump(mode="json", exclude_none=True) if hasattr(usage, "model_dump") else None
+    known = isinstance(prompt, int) and isinstance(completion, int)
+    return prompt or 0, completion or 0, raw, known
+
+
 def _gemini_retry_limit(client: Any) -> int | None:
     """How many times this client would resend a request, read from the client that will actually send it.
 
@@ -291,7 +318,7 @@ def call_gemini(
 
         system_instruction, contents = _build_gemini_contents(messages)
 
-        config_kwargs: dict[str, Any] = {}
+        config_kwargs: dict[str, Any] = {k: v for k, v in GEMINI_GENERATION.items() if v is not None}
         if system_instruction:
             config_kwargs["system_instruction"] = system_instruction
         if tool_schemas:
@@ -341,13 +368,17 @@ def call_gemini(
         elif part.text:
             text_chunks.append(part.text)
 
-    usage = response.usage_metadata
+    prompt, completion, usage_raw, usage_known = _gemini_usage(response.usage_metadata)
     return ProviderResponse(
         content="\n".join(text_chunks) if text_chunks else None,
         tool_calls=tool_calls,
         finish_reason=str(candidate.finish_reason) if candidate and candidate.finish_reason else "stop",
-        prompt_tokens=usage.prompt_token_count if usage and usage.prompt_token_count else 0,
-        completion_tokens=usage.candidates_token_count if usage and usage.candidates_token_count else 0,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        provider="gemini",
+        model=getattr(response, "model_version", None) or model,
+        usage_raw=usage_raw,
+        usage_known=usage_known,
     )
 
 

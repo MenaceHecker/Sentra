@@ -33,6 +33,7 @@ from typing import Any
 import httpx
 from app.agent.budget import MODEL_CALL_CEILING
 from app.agent.orchestrator import MAX_TOOL_ITERATIONS
+from app.agent.provider import GEMINI_GENERATION
 from app.config import get_settings
 from app.ingestion.evaluation import (
     EvaluationExpectation,
@@ -51,7 +52,7 @@ from evaluation.intake import intake_for
 from evaluation.records import VERSION_TAG, RecordWriter, failed_attempts  # noqa: F401
 from evaluation.selection import PlannedAttempt
 
-HARNESS_VERSION = "4"
+HARNESS_VERSION = "5"
 RETRY_PROVENANCE_VERSION = 1
 BASELINE_TICKS = 60
 FAULT_TICKS = 30
@@ -522,6 +523,8 @@ def run_config() -> dict[str, Any]:
         "anthropic_effort": s.anthropic_effort or None,
         "anthropic_max_output_tokens": s.anthropic_max_output_tokens,
         "anthropic_timeout_seconds": s.anthropic_timeout_seconds,
+        "gemini_model": s.gemini_model,
+        "gemini_generation": dict(GEMINI_GENERATION),
         "model_call_ceiling": MODEL_CALL_CEILING,
         "max_tool_iterations": MAX_TOOL_ITERATIONS,
         "hidden_sdk_retries": 0,

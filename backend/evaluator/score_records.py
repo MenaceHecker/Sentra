@@ -26,7 +26,7 @@ from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "7"
+SCORER_VERSION = "8"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
@@ -594,7 +594,9 @@ def _usage(inv: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(calls, list):
         return {"available": False}
     counted = [c for c in calls if c.get("counted") is True]
-    per_call, prompt, completion, missing, lower = [], 0, 0, [], []
+    per_call, missing, lower = [], [], []
+    prompts: list[int] = []
+    completions: list[int] = []
     models = set()
     for call in calls:
         usage = call.get("usage") if isinstance(call.get("usage"), dict) else None
@@ -615,9 +617,9 @@ def _usage(inv: dict[str, Any] | None) -> dict[str, Any]:
         )
         if call.get("counted") is True:
             if isinstance(p, int):
-                prompt += p
+                prompts.append(p)
             if isinstance(c, int):
-                completion += c
+                completions.append(c)
             if usage is None or not isinstance(p, int) or not isinstance(c, int):
                 missing.append(call.get("attempt_no"))
             elif usage.get("usage_lower_bound"):
@@ -634,8 +636,9 @@ def _usage(inv: dict[str, Any] | None) -> dict[str, Any]:
         "attempt_records": len(calls),
         "uncounted_model_calls": len(calls) - len(counted),
         "calls": per_call,
-        "prompt_tokens_known": prompt,
-        "completion_tokens_known": completion,
+        # None when calls were sent and none of them reported the count: unknown, not zero.
+        "prompt_tokens_known": sum(prompts) if prompts or not counted else None,
+        "completion_tokens_known": sum(completions) if completions or not counted else None,
         "tokens_complete": complete,
         "tokens_are_lower_bounds": not complete,
         "calls_without_usage": missing,
@@ -1083,9 +1086,11 @@ def aggregate(rows: list[dict[str, Any]], citations_final: bool | None = None) -
             bucket["correct"] += r["strictly_correct"] is True
     costs = [r["cost"]["cost"] for r in rows]
     tokens = [
-        r["usage"].get("prompt_tokens_known", 0) + r["usage"].get("completion_tokens_known", 0)
+        count
         for r in rows
         if r["usage"].get("available")
+        for count in (r["usage"]["prompt_tokens_known"], r["usage"]["completion_tokens_known"])
+        if count is not None
     ]
     compared = [r for r in rows if r["accuracy"]["review"]["status"] == "ruled"]
     return {
