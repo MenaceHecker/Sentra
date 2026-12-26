@@ -71,6 +71,39 @@ Then validate the private evaluator directory without copying its contents into 
 python -m evaluator.validate --dir "$SENTRA_EVALUATOR_DIR" --require-frozen
 ```
 
+## No-model preflight
+
+Run this before anything else. It calls no model, runs no setup or injection and changes no data.
+
+Set up once. Create a database used only for benchmark runs, never the demo or test one, because evaluation setup deletes telemetry:
+
+```sh
+docker exec sentra-db psql -U sentra -d postgres -c "create database sentra_eval"
+```
+
+In `backend/.env` set `DATABASE_URL` to that database, `EVALUATION_DATABASE_NAME=sentra_eval`, `EVALUATION_MODE=true` and `SIM_EVAL_SETUP_TOKEN`. In `simulated-system/.env` set `EVALUATION_MODE=true`, `EVAL_SETUP_TOKEN` to the same value and `FIXTURE_DIR` to the absolute path of the built fixtures, outside the repository. Generate the token locally and do not paste it anywhere else. Restore the demo `DATABASE_URL` and turn evaluation mode off when benchmark work is finished.
+
+Then run `alembic upgrade head` from `backend/`, start the simulator from `simulated-system/` (`uvicorn app.main:app --port 9000`), and run from `backend/`:
+
+```sh
+python -m evaluation.preflight
+```
+
+Expected output when everything is ready:
+
+```text
+PASS evaluation_mode: on
+PASS setup_token: configured
+PASS database: dedicated, reachable and has every table
+PASS simulator: evaluation mode on and token accepted
+PASS fixture_dir: usable
+PASS scenario checkout-500s: generator scenario exists
+...one line for each of the ten development scenarios...
+PREFLIGHT PASSED: 10 development scenarios, no model called
+```
+
+The exit code is 0 when every check passes, 1 when any fails and 2 when a held-back or unknown scenario is requested. The output holds no token, path, database URL or fixture value. A pass does not exercise setup, injection or ingestion, check the running backend process, the model key or the rate limits, or compare fixture versions with the answer keys.
+
 ## Preflight and one-run cost pilot
 
 Use a dedicated pilot directory. Set all placeholders to coordinator-approved paths and values; never put credentials in these commands or files.
