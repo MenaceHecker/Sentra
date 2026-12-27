@@ -19,6 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.agent import pacing
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,23 @@ class PreflightError(Exception):
     """
 
 
+class QuotaExhausted(PreflightError):
+    """The pacing ledger has no room left, so the request was not sent."""
+
+
+class QuotaRejected(Exception):
+    """Gemini answered 429. The request was sent and counts, and it is never retried. It says nothing about
+    the agent, so it is recorded as a quota failure."""
+
+
+# Time the adapter itself spent waiting for room, so it can be kept out of the call's latency.
+_pacing_wait: ContextVar[float] = ContextVar("pacing_wait", default=0.0)
+
+
+def pacing_wait() -> float:
+    return _pacing_wait.get()
+
+
 # What the client that is about to send a request was actually set to do, read from the client object itself.
 # Recorded per call so a run can show whether the SDK could have repeated a request on its own. The Claude and
 # Gemini adapters report it; a call with nothing here has unknown retry behaviour.
@@ -41,6 +59,7 @@ _client_evidence: ContextVar[dict[str, Any] | None] = ContextVar("client_evidenc
 
 def reset_client_evidence() -> None:
     _client_evidence.set(None)
+    _pacing_wait.set(0.0)
 
 
 def client_evidence() -> dict[str, Any] | None:
@@ -450,7 +469,26 @@ def call_gemini(
             "max_retries": _gemini_retry_limit(client),
         }
     )
-    response = client.models.generate_content(model=model, contents=contents, config=config)
+    # The one place a Gemini request leaves from, so every mode is paced and counted the same way.
+    try:
+        slot, waited = pacing.acquire(pacing.estimate_tokens(messages, tool_schemas))
+    except pacing.DailyLimitReached as exc:
+        raise QuotaExhausted(str(exc)) from exc
+    except pacing.PacingError as exc:
+        raise PreflightError(str(exc)) from exc
+    _pacing_wait.set(waited)
+    try:
+        response = client.models.generate_content(model=model, contents=contents, config=config)
+    except Exception as exc:
+        if getattr(exc, "code", None) == 429:
+            raise QuotaRejected("Gemini answered 429: a quota limit was reached") from exc
+        raise
+    used = getattr(getattr(response, "usage_metadata", None), "prompt_token_count", None)
+    if type(used) is int:
+        try:
+            pacing.settle(slot, used)
+        except pacing.LedgerError:
+            logger.warning("Gemini quota ledger not updated, the estimate stands")
 
     return _normalise_gemini_response(response, model)
 
