@@ -848,3 +848,15 @@ def test_an_existing_loose_rulings_file_is_tightened_before_review_text_goes_in(
     assert rule(world, rulings, attempt_id) == 0
 
     assert stat.S_IMODE(rulings.stat().st_mode) == 0o600
+
+
+def test_a_quota_failure_is_listed_and_never_scored(world: dict[str, Path]) -> None:
+    start, end = good_attempt(2)
+    end["status"] = "quota_failed"
+
+    assert run(world, [sweep(world, "s1", [good_attempt(1), (start, end)])]) == 0
+
+    scores = outputs(world)["scores.json"]
+    assert [a["attempt_id"] for a in scores["attempts"]] == [aid(1)]
+    assert [a["attempt_id"] for a in scores["quota_failures"]] == [aid(2)]
+    assert scores["summary"]["overall"]["n"] == 1

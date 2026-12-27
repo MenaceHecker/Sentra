@@ -88,3 +88,21 @@
   - Scorer version 6 verifies rubric provenance only from a well-formed launch value (commit `4ada27b`). Harness version 3 records the declared rubric version (commit `17124a7`); generated setups report simulator generator version `g1` (commit `e7e5932`, carried through setup by `bae3d4f`).
 - **Not changed:** These entries do not authorize collection, change the approval gate or expose held-back material.
 - **Comparability:** Freeze the versions above before the first baseline run. Any later scoring, audit or collection change needs its own version and a new decision-log entry before results are compared.
+
+## D-10: Benchmark model, free tier limits and Mode A version record
+
+- **Status:** accepted by the coordinator on 27 December 2026.
+- **Decision:** The benchmark uses Gemini `gemini-3.5-flash-lite` on the free tier, run locally, for every mode. The Mode A baseline uses harness version 7, scorer version 10 and retry-provenance version 1. Requests are limited to 15 a minute, 250,000 input tokens a minute and 500 a day. Supersedes the versions in D-9, and extends D-4's supported client to `google-genai` 2.29.0.
+- **Why:** The benchmark needs a model with no API cost. Records made under different models, limits or scoring rules must not be presented as comparable.
+- **Changes:** One attempt per request with redirects off. Generation settings are left at API defaults. Rate limit waits are excluded from latency and timeouts. A quota failure is not a run: it is listed, excluded from every denominator, and its slot is run again. Scorer version 7 to 9 and harness versions 4 to 6 cover the changes between D-9 and this entry. Cost is zero, so no price table is used.
+- **Not changed:** Approval gate, investigator tools, 25-call ceiling, held-back protection and human review.
+- **Comparability:** Any change to the model, settings, limits, prompts or versions needs a new entry before results are compared. Google may use and review prompts sent on the free tier. The evaluator keys were written by Claude and have had no human check; results must say so. This entry does not authorize collection.
+
+## D-11: Pace Gemini below the per-minute limit
+
+- **Status:** accepted by the coordinator on 27 December 2026.
+- **Decision:** Pacing allows 12 requests a minute for every mode, replacing the 15 in D-10. The token and daily limits are unchanged.
+- **Why:** The first baseline sweep, paced at 15, drew a per-minute 429 on its seventh attempt although no more than 15 requests had been sent in any 60 seconds.
+- **Changes:** One constant in the pacing module and the runbook. Harness, scorer and retry-provenance versions are unchanged; each record states the limits it ran under.
+- **Not changed:** Model, settings, prompts, tools, ceiling, approval gate and held-back protection.
+- **Comparability:** The six completed runs from the first sweep are kept. Pacing changes only when a request is sent, not its content, and waits are excluded from latency. The quota-failed attempt is run again.

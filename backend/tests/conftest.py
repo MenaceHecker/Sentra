@@ -6,6 +6,10 @@ import os
 # dev database at TestClient startup.
 os.environ.setdefault("ENABLE_BACKGROUND_JOBS", "false")
 
+# Assigned, not defaulted: a .env set up for benchmark runs turns evaluation mode on, and tests that need it
+# switch it on themselves.
+os.environ["EVALUATION_MODE"] = "false"
+
 from collections.abc import Callable, Generator  # noqa: E402
 
 import app.models  # noqa: E402,F401 -- registers every table on Base.metadata before create_all
@@ -49,6 +53,12 @@ def engine(_test_database: None) -> Generator[sa.Engine, None, None]:
     yield test_engine
     Base.metadata.drop_all(bind=test_engine)
     test_engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _quota_ledger(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test counts against, or waits on, the real Gemini quota ledger."""
+    monkeypatch.setattr(settings, "gemini_quota_file", str(tmp_path_factory.mktemp("quota") / "gemini.json"))
 
 
 @pytest.fixture

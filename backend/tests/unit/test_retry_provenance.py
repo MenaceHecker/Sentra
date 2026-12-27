@@ -148,5 +148,36 @@ def test_no_malformed_value_raises(junk: Any) -> None:
 
 def test_the_supported_client_is_the_pinned_one() -> None:
     requirements = (Path(__file__).resolve().parents[2] / "requirements.txt").read_text()
-    assert {version for _, _, version in sr.NO_HIDDEN_RETRY_CLIENTS} == {"2.23.0"}
-    assert "anthropic==2.23.0" in requirements
+    assert {(sdk, version) for _, sdk, version in sr.NO_HIDDEN_RETRY_CLIENTS} == {
+        ("anthropic", "2.23.0"),
+        ("google-genai", "2.29.0"),
+    }
+    for _, sdk, version in sr.NO_HIDDEN_RETRY_CLIENTS:
+        assert f"{sdk}=={version}" in requirements
+
+
+GEMINI = {"provider": "gemini", "sdk": "google-genai", "sdk_version": "2.29.0", "max_retries": 0}
+
+
+@pytest.mark.parametrize("outcome", ["ok", "unusable", "api_error"])
+def test_a_covered_gemini_call_is_established_whatever_its_outcome(outcome: str) -> None:
+    assert sr.retry_accounting(investigation(call(1, outcome, client=GEMINI)))[:2] == (0, "established")
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        None,
+        {},
+        "google-genai",
+        {**GEMINI, "max_retries": None},
+        {**GEMINI, "max_retries": 4},
+        {**GEMINI, "max_retries": "0"},
+        {**GEMINI, "sdk_version": "2.30.0"},
+        {**GEMINI, "sdk_version": None},
+        {**GEMINI, "sdk": "anthropic"},
+        {**GEMINI, "provider": "anthropic"},
+    ],
+)
+def test_missing_unsupported_or_malformed_gemini_evidence_stays_null(client: Any) -> None:
+    assert sr.retry_accounting(investigation(call(1, "api_error", client=client)))[:2] == (None, "unsupported")

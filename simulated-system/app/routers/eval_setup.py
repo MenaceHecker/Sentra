@@ -43,15 +43,16 @@ Backend handoff contract (what the backend harness, session 4b, relies on)
 import random
 import secrets
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import get_settings
 from app.fixture_engine import FINE_END, FINE_START, FINE_TICK_SECONDS, Rendered, render
-from app.fixture_loader import FixtureError, load_fixture
+from app.fixture_loader import FixtureError, fixture_dir, load_fixture
 from app.generator import GENERATOR_VERSION, _tick_service, tick
+from app.scenarios import SCENARIOS
 from app.seed import seed_deploy_history
 from app.state import Deploy, LogEntry, MetricPoint, Store, store
 
@@ -292,3 +293,41 @@ def eval_status() -> StatusResponse:
         )
     finally:
         store.lock.release()
+
+
+class ReadinessResponse(BaseModel):
+    """Booleans only: nothing from a fixture or a path is reported."""
+
+    fixture_dir: bool
+    fixtures: dict[str, bool]
+    generated: dict[str, bool]
+
+
+def _directory_usable() -> bool:
+    try:
+        fixture_dir()
+    except FixtureError:
+        return False
+    return True
+
+
+def _fixture_renders(fixture_id: str) -> bool:
+    """Whether a setup with this fixture would get as far as having data. Rendered and thrown away."""
+    try:
+        render(load_fixture(fixture_id), datetime(2026, 1, 1, 12, 0, tzinfo=UTC))
+    except Exception:
+        return False  # the cause is not repeated: it could hold artifact text
+    return True
+
+
+@router.get("/readiness", response_model=ReadinessResponse)
+def readiness(
+    fixture_id: list[str] = Query(default=[], max_length=32),
+    generated_id: list[str] = Query(default=[], max_length=32),
+) -> ReadinessResponse:
+    """Read only, for the preflight: says whether each scenario could be set up, and changes nothing."""
+    return ReadinessResponse(
+        fixture_dir=_directory_usable(),
+        fixtures={i: _fixture_renders(i) for i in fixture_id},
+        generated={i: i in SCENARIOS for i in generated_id},
+    )
