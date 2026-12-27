@@ -26,7 +26,7 @@ from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "9"
+SCORER_VERSION = "10"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
