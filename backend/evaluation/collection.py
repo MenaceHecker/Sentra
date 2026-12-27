@@ -31,6 +31,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+from app.agent import pacing
 from app.agent.budget import MODEL_CALL_CEILING
 from app.agent.orchestrator import MAX_TOOL_ITERATIONS
 from app.agent.provider import GEMINI_GENERATION
@@ -52,7 +53,7 @@ from evaluation.intake import intake_for
 from evaluation.records import VERSION_TAG, RecordWriter, failed_attempts  # noqa: F401
 from evaluation.selection import PlannedAttempt
 
-HARNESS_VERSION = "6"
+HARNESS_VERSION = "7"
 RETRY_PROVENANCE_VERSION = 1
 BASELINE_TICKS = 60
 FAULT_TICKS = 30
@@ -114,6 +115,19 @@ class SseCapture:
     parse_errors: int = 0
     first_event_ms: int | None = None
     total_ms: int | None = None
+    # Time the backend announced it was waiting for the model's rate limit. It is left out of the timings above.
+    pacing_wait_ms: int = 0
+    pending_wait: tuple[int, int] | None = None  # (announced at, length), until the next frame arrives
+
+    def settle_wait(self, elapsed_ms: int) -> None:
+        """Counts an announced wait as far as it really passed."""
+        if self.pending_wait:
+            at, length = self.pending_wait
+            self.pacing_wait_ms += max(min(length, elapsed_ms - at), 0)
+            self.pending_wait = None
+
+    def allowed_wait_ms(self) -> int:
+        return self.pacing_wait_ms + (self.pending_wait[1] if self.pending_wait else 0)
 
     def of_type(self, event_type: str) -> list[dict[str, Any]]:
         return [e for e in self.events if e["type"] == event_type]
@@ -127,6 +141,10 @@ def _parse_frame(frame: str) -> tuple[str, str] | None:
         elif line.startswith("data:"):
             data_lines.append(line[len("data:") :].strip())
     return (event_type, "\n".join(data_lines)) if data_lines else None
+
+
+# One wait is never longer than the pacing window, so anything larger is not believed.
+MAX_ANNOUNCED_WAIT_SECONDS = 120
 
 
 class GuardedHttp:
@@ -179,7 +197,7 @@ class GuardedHttp:
                         while "\n\n" in buffer:
                             frame, buffer = buffer.split("\n\n", 1)
                             self._add_frame(capture, frame, started)
-                        if self._clock() > deadline:
+                        if self._clock() > deadline + capture.allowed_wait_ms() / 1000:
                             capture.timed_out = True
                             break
                     if buffer.strip():
@@ -188,7 +206,9 @@ class GuardedHttp:
             capture.timed_out = True
         except httpx.HTTPError as exc:
             capture.transport_error = type(exc).__name__
-        capture.total_ms = round((self._clock() - started) * 1000)
+        elapsed_ms = round((self._clock() - started) * 1000)
+        capture.settle_wait(elapsed_ms)
+        capture.total_ms = elapsed_ms - capture.pacing_wait_ms
         return capture
 
     def _add_frame(self, capture: SseCapture, frame: str, started: float) -> None:
@@ -196,13 +216,19 @@ class GuardedHttp:
         if parsed is None:
             return
         event_type, raw = parsed
-        t_ms = round((self._clock() - started) * 1000)
+        elapsed_ms = round((self._clock() - started) * 1000)
+        capture.settle_wait(elapsed_ms)
+        t_ms = elapsed_ms - capture.pacing_wait_ms
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
             capture.parse_errors += 1
             data = None
-        if capture.first_event_ms is None:
+        if event_type == "pacing":
+            seconds = data.get("wait_seconds") if isinstance(data, dict) else None
+            if isinstance(seconds, int | float) and 0 < seconds <= MAX_ANNOUNCED_WAIT_SECONDS:
+                capture.pending_wait = (elapsed_ms, round(seconds * 1000))
+        elif capture.first_event_ms is None:
             capture.first_event_ms = t_ms
         capture.events.append({"type": event_type, "t_ms": t_ms, "data": data})
 
@@ -528,6 +554,11 @@ def run_config() -> dict[str, Any]:
         "model_call_ceiling": MODEL_CALL_CEILING,
         "max_tool_iterations": MAX_TOOL_ITERATIONS,
         "hidden_sdk_retries": 0,
+        "gemini_limits": {
+            "requests_per_minute": pacing.REQUESTS_PER_MINUTE,
+            "input_tokens_per_minute": pacing.INPUT_TOKENS_PER_MINUTE,
+            "requests_per_day": pacing.REQUESTS_PER_DAY,
+        },
         "evaluation_mode": s.evaluation_mode,
         "harness_version": HARNESS_VERSION,
         "baseline_ticks": BASELINE_TICKS,
@@ -558,6 +589,17 @@ class Harness:
     # Declared by whoever launches the sweep. The runtime has no source of its own: the rubric belongs to the
     # evaluator, whose files the harness does not read. None stays None in the records.
     rubric_version: str | None = None
+    # Whether today's quota still covers a whole investigation; asked before anything is set up.
+    quota_room: Callable[[], bool] = lambda: _quota_room()
+
+
+def _quota_room() -> bool:
+    if get_settings().llm_provider.lower() != "gemini":
+        return True
+    try:
+        return pacing.remaining_today() >= MODEL_CALL_CEILING
+    except pacing.LedgerError:
+        return False
 
 
 def run_attempt(
@@ -611,6 +653,7 @@ def run_attempt(
             "parse_errors": capture.parse_errors,
             "first_event_ms": capture.first_event_ms,
             "total_ms": capture.total_ms,
+            "pacing_wait_ms": capture.pacing_wait_ms,  # not included in any timing above
         }
 
         termination: dict[str, Any] | None = None
@@ -675,7 +718,12 @@ def verify_termination(env: Harness, incident_id: str, *, rejected: bool = False
     stable_since = started
     while True:
         with Session(bind=env.engine) as db:
-            actions = list(db.scalars(select(AuditLog.action).where(AuditLog.incident_id == key)))
+            rows = db.execute(select(AuditLog.action, AuditLog.detail_json).where(AuditLog.incident_id == key)).all()
+        actions = [action for action, _ in rows]
+        # Time spent waiting for the rate limit is not time the investigation failed to finish in.
+        allowed = env.termination_wait_seconds + sum(
+            (_loads(detail) or {}).get("seconds", 0) for action, detail in rows if action == "pacing_wait"
+        )
         now = env.clock()
         if len(actions) != last_count:
             last_count, stable_since = len(actions), now
@@ -684,12 +732,18 @@ def verify_termination(env: Harness, incident_id: str, *, rejected: bool = False
             return {"verified": True, "rejected": True, "audit_rows": 0, "waited_ms": 0}
         if ended and now - stable_since >= env.settle_seconds:
             return {"verified": True, "audit_rows": len(actions), "waited_ms": round((now - started) * 1000)}
-        if now - started >= env.termination_wait_seconds:
+        if now - started >= allowed:
             return {"verified": False, "audit_rows": len(actions), "waited_ms": round((now - started) * 1000)}
         env.sleep(0.25)
 
 
+QUOTA_ERROR_KINDS = ("quota", "quota_exhausted")
+
+
 def _investigation_status(capture: SseCapture, collected: dict[str, Any]) -> str:
+    # A quota failure says nothing about the agent, so it is not filed with the agent's failures.
+    if any(e.get("kind") in QUOTA_ERROR_KINDS for e in collected.get("errors") or []):
+        return "quota_failed"
     if capture.timed_out:
         return "sse_timeout"
     if capture.transport_error or capture.http_status != 200:
@@ -707,16 +761,22 @@ def run_sweep(
     *,
     manifest_version: int,
     rerun_of: dict[int, dict[str, str]] | None = None,
+    resumed_from: str | None = None,
 ) -> dict[str, Any]:
-    """Runs the plan in order. A setup failure, drift, an integrity violation or a crash of the harness
-    itself stops the sweep; a failed investigation does not, and is kept as one."""
+    """Runs the plan in order. A setup failure, drift, an integrity violation, a crash of the harness
+    itself or running out of quota stops the sweep; a failed investigation does not, and is kept as one."""
     env.writer.append(
         "sweep_started",
         {
             "manifest_version": manifest_version,
-            "plan": [{"scenario_id": a.scenario.scenario_id, "repeat": a.repeat} for a in plan],
+            "plan": [
+                {"scenario_id": a.scenario.scenario_id, "repeat": a.repeat}
+                | ({"rerun_of": rerun_of[i]} if rerun_of and i in rerun_of else {})
+                for i, a in enumerate(plan)
+            ],
             "config": run_config(),
-        },
+        }
+        | ({"resumed_from": resumed_from} if resumed_from else {}),
     )
     results: list[dict[str, str]] = []
     stopped: str | None = None
@@ -727,6 +787,9 @@ def run_sweep(
         return {"stopped": "login", "results": results}
     for index, attempt in enumerate(plan):
         link = (rerun_of or {}).get(index)
+        if not env.quota_room():
+            stopped = "quota_exhausted"
+            break
         try:
             status, record = run_attempt(env, attempt, rerun_of=link)
         except HarnessStop as exc:
@@ -736,8 +799,8 @@ def run_sweep(
             stopped = exc.status
             break
         results.append({"scenario_id": attempt.scenario.scenario_id, "repeat": str(attempt.repeat), "status": status})
-        if status == "crashed":
-            stopped = "crashed"
+        if status in ("crashed", "quota_failed"):
+            stopped = status
             break
     env.writer.append("sweep_finished", {"stopped": stopped, "results": results})
     return {"stopped": stopped, "results": results}

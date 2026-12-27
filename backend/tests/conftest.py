@@ -55,6 +55,12 @@ def engine(_test_database: None) -> Generator[sa.Engine, None, None]:
     test_engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _quota_ledger(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test counts against, or waits on, the real Gemini quota ledger."""
+    monkeypatch.setattr(settings, "gemini_quota_file", str(tmp_path_factory.mktemp("quota") / "gemini.json"))
+
+
 @pytest.fixture
 def db_session(engine: sa.Engine) -> Generator[Session, None, None]:
     # Each test runs inside its own transaction (with savepoints so the

@@ -609,6 +609,13 @@ def run(args: argparse.Namespace) -> int:
         rulings=rulings,
         ledger=ledger,
     )
+    # A quota failure says nothing about the agent: it is listed, never scored or counted.
+    quota_failures = [
+        {"attempt_id": a.attempt_id, "scenario_id": a.scenario_id, "repeat": a.repeat}
+        for a in attempts
+        if a.status == "quota_failed"
+    ]
+    attempts = [a for a in attempts if a.status != "quota_failed"]
     rows = [sr.score_attempt(a, ctx) for a in attempts]
     # Decided once for the whole scored set, so no scenario publishes a figure while another is unaudited.
     citations_final = sr.citations_complete(rows)
@@ -676,6 +683,7 @@ def run(args: argparse.Namespace) -> int:
         },
         "summary": {"overall": sr.aggregate(rows, citations_final), "by_scenario": by_scenario},
         "attempts": rows,
+        "quota_failures": quota_failures,
     }
     run_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:8]}"
     cause = _cause_review(rows, keys, by_id)

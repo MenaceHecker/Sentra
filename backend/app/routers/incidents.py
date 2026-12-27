@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session, selectinload
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import iterate_in_threadpool
 
-from app.agent.orchestrator import ErrorEvent, HypothesisEvent, ToolCallEvent, run_investigation
+from app.agent.orchestrator import ErrorEvent, HypothesisEvent, PacingEvent, ToolCallEvent, run_investigation
 from app.audit import write_audit, write_status_change
 from app.db import get_db
 from app.deps import get_current_user
@@ -168,6 +168,8 @@ async def investigate_incident(
                     f"hypothesis: confidence={event.confidence} proposed_actions={len(event.proposed_actions)}"
                 )
                 yield {"event": "hypothesis", "data": json.dumps(_hypothesis_event_payload(event))}
+            elif isinstance(event, PacingEvent):
+                yield {"event": "pacing", "data": json.dumps({"wait_seconds": event.wait_seconds})}
             elif isinstance(event, ErrorEvent):
                 events_summary.append(f"error: {event.message}")
                 yield {"event": "error", "data": json.dumps({"message": event.message})}
