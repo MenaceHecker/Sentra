@@ -45,14 +45,18 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.agent import pacing
 from app.agent.budget import MODEL_CALL_CEILING, BudgetExhausted, ModelCallBudget
 from app.agent.context import format_tool_result_for_context
 from app.agent.prompts import build_initial_messages, build_tool_schemas
 from app.agent.provider import (
     PreflightError,
     ProviderResponse,
+    QuotaExhausted,
+    QuotaRejected,
     call_llm,
     client_evidence,
+    pacing_wait,
     reset_client_evidence,
 )
 from app.audit import write_audit, write_status_change
@@ -102,13 +106,20 @@ class HypothesisEvent:
 
 
 @dataclass
+class PacingEvent:
+    """The investigation is about to wait for the model's rate limit."""
+
+    wait_seconds: float
+
+
+@dataclass
 class ErrorEvent:
     """Emitted when the orchestrator hits an unrecoverable error."""
 
     message: str
 
 
-InvestigationEvent = ToolCallEvent | HypothesisEvent | ErrorEvent
+InvestigationEvent = PacingEvent | ToolCallEvent | HypothesisEvent | ErrorEvent
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +200,14 @@ def _llm_call_detail(settings: Any, response: ProviderResponse, iteration: int) 
 # ---------------------------------------------------------------------------
 # Evidence helpers
 # ---------------------------------------------------------------------------
+
+
+def _call_timing(started: float, waited: float) -> dict[str, int]:
+    """The call's own time, and separately any time spent waiting for the rate limit."""
+    inside = pacing_wait()
+    took = {"elapsed_ms": max(round((time.monotonic() - started - inside) * 1000), 0)}
+    total = round((waited + inside) * 1000)
+    return {**took, "pacing_wait_ms": total} if total else took
 
 
 def _provenance(settings: Any, invocation_id: str) -> dict[str, Any]:
@@ -291,6 +310,19 @@ def run_investigation(
     budget = budget if budget is not None else ModelCallBudget()
     logger.info("Investigation started | incident_id=%s", incident_id)
 
+    # An investigation may make up to `ceiling` calls, so it does not start on a day that cannot cover them.
+    if settings.llm_provider.lower() == "gemini":
+        try:
+            room = pacing.remaining_today()
+            problem = f"{room} Gemini requests left today, {budget.ceiling} are needed to start"
+        except pacing.LedgerError as exc:
+            room, problem = 0, str(exc)
+        if room < budget.ceiling:
+            write_audit(db, incident_id, "system", "llm_error", {"message": problem, "kind": "quota_exhausted"})
+            db.commit()
+            yield ErrorEvent(message=f"LLM error: {problem}")
+            return
+
     # Update incident status
     old_status = incident.status
     incident.status = "investigating"
@@ -357,6 +389,27 @@ def run_investigation(
             )
             db.commit()
 
+        # Waiting happens here, announced, so a caller can keep it out of its timings and timeouts. The
+        # adapter enforces the same limits itself; anything it refuses is reported by the call below.
+        waited = 0.0
+        if settings.llm_provider.lower() == "gemini":
+            estimate = pacing.estimate_tokens(messages, tool_schemas)
+            while True:
+                try:
+                    wait = pacing.seconds_until_slot(estimate)
+                except pacing.PacingError:
+                    break
+                if not wait:
+                    break
+                write_audit(
+                    db, incident_id, "system", "pacing_wait", {"attempt_no": attempt_no, "seconds": round(wait, 3)}
+                )
+                if settings.evaluation_mode:
+                    db.commit()
+                yield PacingEvent(wait_seconds=wait)
+                pacing.sleep(wait)
+                waited += wait
+
         started = time.monotonic()
         try:
             response: ProviderResponse = call_llm(messages, tool_schemas)
@@ -381,7 +434,11 @@ def run_investigation(
                 incident_id,
                 "system",
                 "llm_error",
-                {"message": str(exc), "kind": "preflight", "iteration": iterations},
+                {
+                    "message": str(exc),
+                    "kind": "quota_exhausted" if isinstance(exc, QuotaExhausted) else "preflight",
+                    "iteration": iterations,
+                },
             )
             incident.status = "investigating"
             db.commit()
@@ -398,12 +455,14 @@ def run_investigation(
                     "attempt_no": attempt_no,
                     "outcome": "api_error",
                     "counted": True,
-                    "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    **_call_timing(started, waited),
+                    **({"error_kind": "quota"} if isinstance(exc, QuotaRejected) else {}),
                     "ceiling": budget.ceiling,
                     **_provenance(settings, invocation_id),
                 },
             )
-            write_audit(db, incident_id, "system", "llm_error", {"message": str(exc), "iteration": iterations})
+            quota = {"kind": "quota"} if isinstance(exc, QuotaRejected) else {}
+            write_audit(db, incident_id, "system", "llm_error", {"message": str(exc), "iteration": iterations, **quota})
             incident.status = "investigating"  # leave open for retry
             db.commit()
             yield ErrorEvent(message=f"LLM error: {exc}")
@@ -417,7 +476,7 @@ def run_investigation(
                 "attempt_no": attempt_no,
                 "outcome": "unusable" if response.error_kind else "ok",
                 "counted": True,
-                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                **_call_timing(started, waited),
                 "error_kind": response.error_kind,
                 "ceiling": budget.ceiling,
                 **_provenance(settings, invocation_id),
