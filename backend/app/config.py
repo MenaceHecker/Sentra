@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     # telemetry only changes through app.ingestion.setup, which also deletes
     # it, so it will only run against a database whose name matches
     # evaluation_database_name. Leave that empty and setup refuses to run.
+    # Where Gemini requests are counted against the free tier's limits (app/agent/pacing.py). Empty uses
+    # ~/.sentra/gemini_quota.json. The backend and the harness must see the same file.
+    gemini_quota_file: str = ""
+
     evaluation_mode: bool = False
     evaluation_database_name: str = ""
 
