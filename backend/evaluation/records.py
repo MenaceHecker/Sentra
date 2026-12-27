@@ -130,3 +130,34 @@ def failed_attempts(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 }
             )
     return failed
+
+
+def unfinished_slots(records: list[dict[str, Any]]) -> list[tuple[str, int, dict[str, str] | None]]:
+    """The planned attempts of a sweep that still have no result: those never started, stopped by quota, or
+    cut off before finishing. Each is (scenario, repeat, the attempt it would be a rerun of). Attempts that
+    finished any other way, failures included, have their result and are not run again."""
+    sweep = next((r for r in records if r["type"] == "sweep_started"), None)
+    if sweep is None:
+        raise RecordError("the records hold no sweep to resume")
+    finished = {r["attempt_id"]: r for r in records if r["type"] == "attempt_finished"}
+    started = {(r["scenario_id"], r["repeat"]): r["attempt_id"] for r in records if r["type"] == "attempt_started"}
+    pending = []
+    for item in sweep["plan"]:
+        slot = (item["scenario_id"], item["repeat"])
+        attempt_id = started.get(slot)
+        end = finished.get(attempt_id) if attempt_id else None
+        if end is not None and end["status"] != "quota_failed":
+            continue
+        link = {"sweep_id": sweep["sweep_id"], "attempt_id": attempt_id} if attempt_id else item.get("rerun_of")
+        pending.append((*slot, link))
+    return pending
+
+
+def resumed_by(directories: set[Path], sweep_id: str) -> str | None:
+    """The sweep that already resumed this one, if any. Resuming it again would run the same slots twice."""
+    for directory in directories:
+        for path in sorted(directory.glob("sweep-*.jsonl")):
+            for record in read_records(path):
+                if record.get("type") == "sweep_started" and record.get("resumed_from") == sweep_id:
+                    return record["sweep_id"]
+    return None
