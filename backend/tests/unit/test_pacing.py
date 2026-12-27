@@ -68,13 +68,14 @@ def use(requests: int) -> None:
     pacing.ledger_path().write_text(json.dumps({"day": pacing._today(), "requests": requests, "recent": []}))
 
 
-def test_the_sixteenth_request_in_a_minute_waits_for_the_first_to_leave_the_window(clock: Clock) -> None:
-    for _ in range(15):
+def test_a_request_past_the_per_minute_limit_waits_for_the_first_to_leave_the_window(clock: Clock) -> None:
+    for _ in range(pacing.REQUESTS_PER_MINUTE):
         assert pacing.acquire(10)[1] == 0
 
     _, waited = pacing.acquire(10)
 
-    assert waited == pytest.approx(pacing.WINDOW_SECONDS) and pacing.remaining_today() == 500 - 16
+    assert waited == pytest.approx(pacing.WINDOW_SECONDS)
+    assert pacing.remaining_today() == 500 - pacing.REQUESTS_PER_MINUTE - 1
 
 
 def test_input_tokens_are_limited_per_minute_and_the_reported_count_replaces_the_estimate(clock: Clock) -> None:
@@ -177,7 +178,7 @@ def test_a_wait_is_announced_recorded_and_left_out_of_the_call_time(
     db_session: Session, incident: Any, monkeypatch: pytest.MonkeyPatch, clock: Clock, gemini: None
 ) -> None:
     scripted(monkeypatch, [ProviderResponse(content=GOOD_HYPOTHESIS)])
-    for _ in range(15):
+    for _ in range(pacing.REQUESTS_PER_MINUTE):
         pacing.acquire(10)
 
     events = list(run_investigation(db_session, incident))

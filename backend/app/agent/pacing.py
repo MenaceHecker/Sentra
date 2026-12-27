@@ -22,7 +22,8 @@ from zoneinfo import ZoneInfo
 
 from app.config import get_settings
 
-REQUESTS_PER_MINUTE = 15
+# Google allows 15. Pacing right at 15 still drew a 429, so this leaves room.
+REQUESTS_PER_MINUTE = 12
 INPUT_TOKENS_PER_MINUTE = 250_000
 REQUESTS_PER_DAY = 500
 # A second longer than a minute, so a request does not land on the edge of Google's own window.

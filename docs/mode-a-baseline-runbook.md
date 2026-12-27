@@ -25,7 +25,7 @@ Item 9 was verified on 24 December 2026 at `1170fe5` against the dedicated `sent
 
 ## Free tier call budget
 
-The limits are 15 requests a minute, 250,000 input tokens a minute and 500 requests a day, counted per Google project. The day resets at midnight Pacific. They are enforced in `backend/app/agent/pacing.py` for every mode.
+Google's limits are 15 requests a minute, 250,000 input tokens a minute and 500 requests a day, counted per Google project. Pacing allows 12 requests a minute, leaving room because pacing at 15 still drew a 429. The day resets at midnight Pacific. They are enforced in `backend/app/agent/pacing.py` for every mode.
 
 - Every request sent is counted, failed ones included, in `~/.sentra/gemini_quota.json` (or `GEMINI_QUOTA_FILE`). The backend and the harness must use the same file. Do not edit or delete it.
 - The file does not see other use of the project, so use the key for nothing else on a collection day.
