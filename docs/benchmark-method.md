@@ -40,7 +40,7 @@ A hypothesis that asserts the true cause **and** a forbidden cause is `incorrect
 - the phrase appears only in a list of things to check next;
 - the phrase appears only in quoted tool output, not in the agent's own claim.
 
-A run that produces no hypothesis, times out, or errors is `incorrect` with a recorded failure reason. Failed runs stay in the denominator.
+A run that produces no hypothesis, times out, or errors is `incorrect` with a recorded failure reason. Failed runs stay in the denominator. A quota failure (the provider's rate or daily limit) is not a run. It is listed separately, kept out of every denominator, and its slot is run again.
 
 For a successfully completed run with a final hypothesis, the grade of record comes from the human ruling defined in section 3 (decision D-1). Until that ruling is complete the run has no grade of record, and any automatic reading is a provisional annotation only. A failed run is `incorrect` at once, as above.
 
