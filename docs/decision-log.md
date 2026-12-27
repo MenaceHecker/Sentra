@@ -97,3 +97,12 @@
 - **Changes:** One attempt per request with redirects off. Generation settings are left at API defaults. Rate limit waits are excluded from latency and timeouts. A quota failure is not a run: it is listed, excluded from every denominator, and its slot is run again. Scorer version 7 to 9 and harness versions 4 to 6 cover the changes between D-9 and this entry. Cost is zero, so no price table is used.
 - **Not changed:** Approval gate, investigator tools, 25-call ceiling, held-back protection and human review.
 - **Comparability:** Any change to the model, settings, limits, prompts or versions needs a new entry before results are compared. Google may use and review prompts sent on the free tier. The evaluator keys were written by Claude and have had no human check; results must say so. This entry does not authorize collection.
+
+## D-11: Pace Gemini below the per-minute limit
+
+- **Status:** accepted by the coordinator on 27 December 2026.
+- **Decision:** Pacing allows 12 requests a minute for every mode, replacing the 15 in D-10. The token and daily limits are unchanged.
+- **Why:** The first baseline sweep, paced at 15, drew a per-minute 429 on its seventh attempt although no more than 15 requests had been sent in any 60 seconds.
+- **Changes:** One constant in the pacing module and the runbook. Harness, scorer and retry-provenance versions are unchanged; each record states the limits it ran under.
+- **Not changed:** Model, settings, prompts, tools, ceiling, approval gate and held-back protection.
+- **Comparability:** The six completed runs from the first sweep are kept. Pacing changes only when a request is sent, not its content, and waits are excluded from latency. The quota-failed attempt is run again.
