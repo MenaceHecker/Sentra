@@ -9,15 +9,35 @@ Item 9 was verified on 24 December 2026 at `1170fe5` against the dedicated `sent
 ## Blockers before collection
 
 - Choose and record the exact rubric tag from the private frozen evaluator input. The tag must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Do not infer it from this runbook or print key contents.
-- Freeze `LLM_PROVIDER=anthropic`, the exact currently supported Anthropic model ID, effort, output-token limit and timeout. The source default is not a freeze. Confirm the installed Anthropic SDK is exactly `2.23.0`; retry provenance is supported only for that SDK and must be recorded from each sending client.
+- Freeze the model and settings in [Model and settings](#model-and-settings). The source default is not a freeze.
 - Freeze the prompt and tool-schema revisions/hashes, the remaining runtime configuration and the development fixture/key set. Store these in a private freeze manifest with the source commit and hashes; run records do not contain prompt hashes.
-- Set an estimated USD spending cap and a conservative rule for unknown cost. The harness enforces a 25-call per-investigation ceiling, not a dollar ceiling. The operator must stop before continuing if the pilot cost is unknown or the projected sweep exceeds the approved cap.
-- Choose existing, access-controlled absolute directories outside the repository for pilot records, baseline records, scores, the evaluator inputs, rulings, citation ledger and price table. Create the directories and record their locations in the freeze manifest. Records are append-only and must not overwrite older results.
+- Accept the [free tier call budget](#free-tier-call-budget), and confirm on the AI Studio rate limit page that the key's project still has no billing and these limits.
+- Choose existing, access-controlled absolute directories outside the repository for pilot records, baseline records, scores, the evaluator inputs, rulings and citation ledger. Create the directories and record their locations in the freeze manifest. Records are append-only and must not overwrite older results.
 - Decide whether the one-run cost pilot is separate from the 30-run baseline. Recommended: keep it in its own records directory and exclude it from the baseline unless the coordinator explicitly maps it to a scheduled slot.
+
+## Model and settings
+
+- `LLM_PROVIDER=gemini`, `GEMINI_MODEL=gemini-3.5-flash-lite`, on the free tier, run locally. Google may use and review prompts sent on the free tier.
+- Generation settings: temperature, top-p, top-k, maximum output tokens and thinking configuration are not sent, so the API's own defaults apply. Each run records them as null, with the model that answered.
+- SDK `google-genai` exactly `2.29.0`, one attempt, redirects not followed. Retry provenance is supported only for that SDK version.
+- Leave `OPENAI_API_KEY` empty, so runbook search uses the local hash embedding.
+- The backend call to Gemini has no timeout of its own. The harness gives an investigation 600 seconds (`--sse-timeout`), not counting rate limit waits.
+
+## Free tier call budget
+
+The limits are 15 requests a minute, 250,000 input tokens a minute and 500 requests a day, counted per Google project. The day resets at midnight Pacific. They are enforced in `backend/app/agent/pacing.py` for every mode.
+
+- Every request sent is counted, failed ones included, in `~/.sentra/gemini_quota.json` (or `GEMINI_QUOTA_FILE`). The backend and the harness must use the same file. Do not edit or delete it.
+- The file does not see other use of the project, so use the key for nothing else on a collection day.
+- Run one investigation at a time. An investigation starts only if 25 requests are left that day.
+- Input tokens are estimated before sending and corrected from Gemini's count afterwards, so a 429 is still possible. It is not retried.
+- Waits are recorded as `pacing_wait_ms` and left out of the latency figures and the harness timeouts.
+- The baseline needs at most 750 requests (30 runs of 25), so up to two days, plus the pilot.
+- The cost is zero on the free tier. Do not pass `--prices` to the scorer; it reports cost as unknown.
 
 ## Verified versions to freeze
 
-- Harness: `3`; scorer: `6`; retry-provenance: `1`.
+- Harness: `7`; scorer: `10`; retry-provenance: `1`.
 - Hypothesis-review protocol: `1`; anonymization: `1`; citation-audit protocol: `1`; citation-audit method: `1`.
 - Generated setup version: `g1`. The scorer checks a setup's `fixture_version` against the key's identifier-shaped version; an absent or malformed value cannot match a valid key version.
 - D-2 and D-3 are accepted. D-4 is accepted with the rules in `decision-log.md`.
@@ -112,15 +132,16 @@ Use a dedicated pilot directory. Set all placeholders to coordinator-approved pa
 cd /Users/tm2508/Dev/Sentra/backend
 source .venv/bin/activate
 umask 077
-export LLM_PROVIDER=anthropic
+export LLM_PROVIDER=gemini
 export SENTRA_EVALUATOR_DIR=/absolute/private/path/to/evaluator
 export SENTRA_PILOT_RECORDS_DIR=/absolute/private/path/to/pilot-records
 export SENTRA_PILOT_SCORE_DIR=/absolute/private/path/to/pilot-scores
-export SENTRA_PRICE_TABLE=/absolute/private/path/to/frozen-prices.json
 export RUBRIC_VERSION='replace-with-the-privately-checked-tag'
 mkdir -p "$SENTRA_PILOT_RECORDS_DIR" "$SENTRA_PILOT_SCORE_DIR"
 python -m evaluation.run_eval --scenarios checkout-500s --repeats 1 --phase 1 --rubric-version "$RUBRIC_VERSION" --records-dir "$SENTRA_PILOT_RECORDS_DIR" --dry-run
 ```
+
+The running backend must use the same settings: start it from `backend/` with `uvicorn app.main:app --port 8000`.
 
 Check the dry-run says one attempt, inspect only the non-secret settings against the freeze manifest, and verify the records directory is outside the repository. Then run exactly that one attempt:
 
@@ -128,14 +149,14 @@ Check the dry-run says one attempt, inspect only the non-secret settings against
 python -m evaluation.run_eval --scenarios checkout-500s --repeats 1 --phase 1 --rubric-version "$RUBRIC_VERSION" --records-dir "$SENTRA_PILOT_RECORDS_DIR"
 ```
 
-Copy the printed `sweep-….jsonl` path into `PILOT_RECORD` without printing the record contents. Score the pilot with the frozen private inputs and prices:
+Copy the printed `sweep-….jsonl` path into `PILOT_RECORD` without printing the record contents. Score the pilot with the frozen private inputs:
 
 ```sh
 export PILOT_RECORD=/absolute/private/path/to/pilot-records/sweep-....jsonl
-python -m evaluator.score run --records "$PILOT_RECORD" --out-dir "$SENTRA_PILOT_SCORE_DIR" --scenarios checkout-500s --evaluator-dir "$SENTRA_EVALUATOR_DIR" --prices "$SENTRA_PRICE_TABLE"
+python -m evaluator.score run --records "$PILOT_RECORD" --out-dir "$SENTRA_PILOT_SCORE_DIR" --scenarios checkout-500s --evaluator-dir "$SENTRA_EVALUATOR_DIR"
 ```
 
-Check the pilot's per-call usage, retry provenance and estimated cost privately. Any unknown cost, unsupported retry evidence, unexpected configuration or cap breach stops continuation. A failed investigation is retained but does not itself stop `run_eval`; setup failure, state drift, integrity failure, unverified worker termination or a harness failure stops the sweep. There is no automatic dollar-limit stop.
+Check the pilot's per-call usage, retry provenance and request count privately. Unsupported retry evidence, an unexpected configuration or a quota failure stops continuation. A failed investigation is retained but does not itself stop `run_eval`; setup failure, state drift, integrity failure, unverified worker termination, a harness failure or a quota limit stops the sweep.
 
 ## Thirty-run development collection
 
@@ -150,17 +171,27 @@ python -m evaluation.run_eval --repeats 3 --phase 1 --rubric-version "$RUBRIC_VE
 python -m evaluation.run_eval --repeats 3 --phase 1 --rubric-version "$RUBRIC_VERSION" --records-dir "$SENTRA_RUN_RECORDS_DIR"
 ```
 
-The dry-run must show 30 attempts. Phase 1 refuses held-back selection. Keep every returned sweep file, including failed attempts; do not resume by editing or replacing a record file. A normal failed investigation is one retained outcome and the harness can continue. Stop manually if the approved cost rule is reached.
+The dry-run must show 30 attempts. Phase 1 refuses held-back selection. Keep every returned sweep file, including failed attempts; do not resume by editing or replacing a record file. A normal failed investigation is one retained outcome and the harness can continue.
+
+### Resuming after a quota stop
+
+A sweep ending `STOPPED: quota_exhausted` or `STOPPED: quota_failed` is expected. A `quota_failed` attempt is kept, but it is not an agent failure and the scorer lists it without scoring it. After midnight Pacific, run what is left into a new file:
+
+```sh
+python -m evaluation.run_eval --resume-from "$SENTRA_RUN_RECORDS_DIR/sweep-id-from-output.jsonl" --rubric-version "$RUBRIC_VERSION" --records-dir "$SENTRA_RUN_RECORDS_DIR"
+```
+
+Resume from the newest file. Resuming works for development scenarios only, whatever `--phase` says. It runs attempts never started, stopped by quota or cut off before finishing, and nothing that already has a result. Repeat until nothing is left. A file that has already been resumed is refused, so keep every sweep file in the same records directory. Do not use `retry_failed.py` for quota stops, or the same attempt could run twice.
 
 ## Human review and final scoring
 
-The full baseline command writes one sweep file. Set `BASELINE_RECORD` to the exact path printed by that command. Run the scorer on that file only. The first scoring pass creates full hypothesis-review and citation-audit packets; pending reviews keep dependent figures withheld.
+The baseline is one sweep file for each day of collection. Set `BASELINE_RECORD` to the exact path printed by the first, and pass every baseline file after `--records` in each scoring command. The first scoring pass creates full hypothesis-review and citation-audit packets; pending reviews keep dependent figures withheld.
 
 ```sh
 export BASELINE_RECORD=/absolute/private/path/to/baseline-records/sweep-id-from-output.jsonl
 export RULINGS_FILE=/absolute/private/path/to/rulings.jsonl
 export AUDIT_LEDGER=/absolute/private/path/to/citation-audit.jsonl
-python -m evaluator.score run --records "$BASELINE_RECORD" --out-dir "$SENTRA_BASELINE_SCORE_DIR" --evaluator-dir "$SENTRA_EVALUATOR_DIR" --prices "$SENTRA_PRICE_TABLE"
+python -m evaluator.score run --records "$BASELINE_RECORD" --out-dir "$SENTRA_BASELINE_SCORE_DIR" --evaluator-dir "$SENTRA_EVALUATOR_DIR"
 ```
 
 For every hypothesis packet, a human reviewer blinded to mode reads the complete anonymized hypothesis and records a complete ruling. Use the actual packet path and the reviewer's judgments for each attempt:
@@ -186,11 +217,11 @@ Run a correction command only when the auditor's finding requires it, with the a
 After all required rulings and audits are complete, run `score run` again on the same 30 baseline records, adding the private `--rulings` and `--audit-ledger` paths:
 
 ```sh
-python -m evaluator.score run --records "$BASELINE_RECORD" --out-dir "$SENTRA_BASELINE_SCORE_DIR" --evaluator-dir "$SENTRA_EVALUATOR_DIR" --prices "$SENTRA_PRICE_TABLE" --rulings "$RULINGS_FILE" --audit-ledger "$AUDIT_LEDGER"
+python -m evaluator.score run --records "$BASELINE_RECORD" --out-dir "$SENTRA_BASELINE_SCORE_DIR" --evaluator-dir "$SENTRA_EVALUATOR_DIR" --rulings "$RULINGS_FILE" --audit-ledger "$AUDIT_LEDGER"
 ```
 
-Preserve the original records, packets, ledger and all scorer outputs. Verify the final output reports 30 retained attempts, complete review/audit coverage, no unresolved blockers, and the frozen scorer/audit/retry versions before preparing any aggregate report.
+Preserve the original records, packets, ledger and all scorer outputs. Verify the final output reports 30 scored attempts (quota failures are listed separately), complete review/audit coverage, no unresolved blockers, and the frozen scorer/audit/retry versions before preparing any aggregate report.
 
 ## What remains a coordinator freeze decision
 
-Record the exact model ID and settings; prompt/tool hashes; the rubric tag; fixture and key versions; runtime and dependency revisions; scorer 6, harness 3, retry provenance 1, review/audit/anonymization versions; reviewer assignment and blinding procedure; pricing source/date; dollar cap and unknown-cost rule; pilot treatment; seed/order/timeout and stop/rerun policy; and private storage locations and access controls. A valid dry-run or a proposed decision entry is not collection authorization.
+Record the exact model ID and settings; prompt/tool hashes; the rubric tag; fixture and key versions; runtime and dependency revisions; scorer 10, harness 7, retry provenance 1, review/audit/anonymization versions; reviewer assignment and blinding procedure; the free tier call budget; pilot treatment; seed/order/timeout and stop/rerun policy; and private storage locations and access controls. A valid dry-run or a proposed decision entry is not collection authorization.
