@@ -100,9 +100,9 @@
 
 ## D-11: Pace Gemini below the per-minute limit
 
-- **Status:** accepted by the coordinator on 27 December 2026.
+- **Status:** accepted by the coordinator on 27 December 2026, amended on 28 December 2026.
 - **Decision:** Pacing allows 12 requests a minute for every mode, replacing the 15 in D-10. The token and daily limits are unchanged.
-- **Why:** The first baseline sweep, paced at 15, drew a per-minute 429 on its seventh attempt although no more than 15 requests had been sent in any 60 seconds.
-- **Changes:** One constant in the pacing module and the runbook. Harness, scorer and retry-provenance versions are unchanged; each record states the limits it ran under.
+- **Why:** A sweep paced at 15 drew a 429 on its seventh attempt. The quota that triggered it was not recorded, so the cause is unverified. 12 a minute is a precaution.
+- **Changes:** One constant in the pacing module and the runbook. Harness version 8 records which quota a 429 names. Scorer version 11 refuses to score records files whose configurations differ, and resume refuses a sweep recorded under a different configuration. These supersede the harness and scorer versions in D-10. Retry-provenance version is unchanged; each record states the limits it ran under.
 - **Not changed:** Model, settings, prompts, tools, ceiling, approval gate and held-back protection.
-- **Comparability:** The six completed runs from the first sweep are kept. Pacing changes only when a request is sent, not its content, and waits are excluded from latency. The quota-failed attempt is run again.
+- **Comparability:** Runs collected at 15 are kept as a separately labeled sweep and excluded from the baseline. The baseline is 30 runs collected under one configuration.
