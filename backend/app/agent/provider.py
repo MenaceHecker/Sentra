@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -41,6 +42,53 @@ class QuotaExhausted(PreflightError):
 class QuotaRejected(Exception):
     """Gemini answered 429. The request was sent and counts, and it is never retried. It says nothing about
     the agent, so it is recorded as a quota failure."""
+
+    def __init__(self, message: str, quota: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.quota = quota or {"violations": [], "retry_delay": None}
+
+
+# One format per field, so nothing but a quota name, a number, a model or a delay can be recorded.
+_QUOTA_FORMATS = {
+    "quota_id": re.compile(r"(?=[A-Za-z]*Per)[A-Z][A-Za-z]{0,150}(-[A-Za-z]{1,20}){0,2}"),
+    "quota_metric": re.compile(r"generativelanguage\.googleapis\.com/[a-z_]{1,100}"),
+    "quota_value": re.compile(r"[0-9]{1,15}"),
+    "model": re.compile(r"gemini-[a-z0-9.-]{1,60}"),
+    "retry_delay": re.compile(r"[0-9]{1,9}(\.[0-9]{1,9})?s"),
+}
+_QUOTA_FAILURE = "type.googleapis.com/google.rpc.QuotaFailure"
+_RETRY_INFO = "type.googleapis.com/google.rpc.RetryInfo"
+
+
+def _quota_details(body: Any) -> dict[str, Any]:
+    """Which limit a 429 named, picked field by field so the error message and the rest of the body are
+    never kept. Empty when Google said nothing in the expected shape."""
+
+    def clean(field: str, value: Any) -> str | None:
+        return value if isinstance(value, str) and _QUOTA_FORMATS[field].fullmatch(value) else None
+
+    def dicts(value: Any) -> list[dict[str, Any]]:
+        return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+    error = body.get("error") if isinstance(body, dict) else None
+    violations: list[dict[str, str | None]] = []
+    retry_delay = None
+    for detail in dicts(error.get("details") if isinstance(error, dict) else None):
+        if detail.get("@type") == _RETRY_INFO:
+            retry_delay = clean("retry_delay", detail.get("retryDelay")) or retry_delay
+        if detail.get("@type") != _QUOTA_FAILURE:
+            continue
+        for v in dicts(detail.get("violations")):
+            dimensions = v.get("quotaDimensions")
+            violations.append(
+                {
+                    "quota_id": clean("quota_id", v.get("quotaId")),
+                    "quota_metric": clean("quota_metric", v.get("quotaMetric")),
+                    "quota_value": clean("quota_value", v.get("quotaValue")),
+                    "model": clean("model", dimensions.get("model")) if isinstance(dimensions, dict) else None,
+                }
+            )
+    return {"violations": violations, "retry_delay": retry_delay}
 
 
 # Time the adapter itself spent waiting for room, so it can be kept out of the call's latency.
@@ -481,7 +529,8 @@ def call_gemini(
         response = client.models.generate_content(model=model, contents=contents, config=config)
     except Exception as exc:
         if getattr(exc, "code", None) == 429:
-            raise QuotaRejected("Gemini answered 429: a quota limit was reached") from exc
+            quota = _quota_details(getattr(exc, "details", None))
+            raise QuotaRejected("Gemini answered 429: a quota limit was reached", quota) from exc
         raise
     used = getattr(getattr(response, "usage_metadata", None), "prompt_token_count", None)
     if type(used) is int:
