@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from app.config import get_settings
 
-# Google allows 15. Pacing right at 15 still drew a 429, so this leaves room.
+# Google allows 15. A sweep at 15 drew a 429 of unrecorded cause, so 12 is a precaution.
 REQUESTS_PER_MINUTE = 12
 INPUT_TOKENS_PER_MINUTE = 250_000
 REQUESTS_PER_DAY = 500
