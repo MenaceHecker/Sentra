@@ -10,7 +10,10 @@ from typing import Any
 import httpx
 import pytest
 from evaluation import run_eval
-from evaluation.collection import GuardedHttp
+from evaluation.collection import (
+    GuardedHttp,
+    run_config,
+)
 from evaluation.intake import INTAKE
 from evaluation.records import REPO_ROOT, RecordError, RecordWriter, read_records, resolve_records_dir
 from evaluation.selection import SelectionError, load_manifest, select_attempts
@@ -387,7 +390,10 @@ def test_a_stream_that_outlasts_the_deadline_is_cut_off_and_marked_timed_out() -
 
 def write_failed_sweep(tmp_path: Path, scenario_id: str) -> Path:
     writer = RecordWriter(tmp_path, "old")
-    writer.append("attempt_started", {"attempt_id": "a1", "scenario_id": scenario_id, "repeat": 1})
+    writer.append("sweep_started", {"config": run_config()})
+    writer.append(
+        "attempt_started", {"attempt_id": "a1", "scenario_id": scenario_id, "repeat": 1, "config": run_config()}
+    )
     writer.append("attempt_finished", {"attempt_id": "a1", "status": "investigation_failed"})
     writer.close()
     return writer.path
@@ -420,8 +426,10 @@ def test_a_rerun_only_takes_the_named_scenarios_from_the_file(tmp_path: Path, ca
     from evaluation import retry_failed
 
     writer = RecordWriter(tmp_path, "old2")
+    writer.append("sweep_started", {"config": run_config()})
     for number, scenario in enumerate(DEVELOPMENT[:2]):
-        writer.append("attempt_started", {"attempt_id": f"a{number}", "scenario_id": scenario, "repeat": 1})
+        start = {"attempt_id": f"a{number}", "scenario_id": scenario, "repeat": 1, "config": run_config()}
+        writer.append("attempt_started", start)
         writer.append("attempt_finished", {"attempt_id": f"a{number}", "status": "investigation_failed"})
     writer.close()
 
