@@ -25,7 +25,7 @@ Item 9 was verified on 24 December 2026 at `1170fe5` against the dedicated `sent
 
 ## Free tier call budget
 
-Google's limits are 15 requests a minute, 250,000 input tokens a minute and 500 requests a day, counted per Google project. Pacing allows 12 requests a minute, leaving room because pacing at 15 still drew a 429. The day resets at midnight Pacific. They are enforced in `backend/app/agent/pacing.py` for every mode.
+Google's limits are 15 requests a minute, 250,000 input tokens a minute and 500 requests a day, counted per Google project. Pacing allows 12 requests a minute as a precaution, after a sweep paced at 15 drew a 429 whose quota was not recorded. The day resets at midnight Pacific. They are enforced in `backend/app/agent/pacing.py` for every mode.
 
 - Every request sent is counted, failed ones included, in `~/.sentra/gemini_quota.json` (or `GEMINI_QUOTA_FILE`). The backend and the harness must use the same file. Do not edit or delete it.
 - The file does not see other use of the project, so use the key for nothing else on a collection day.
@@ -37,7 +37,7 @@ Google's limits are 15 requests a minute, 250,000 input tokens a minute and 500 
 
 ## Verified versions to freeze
 
-- Harness: `7`; scorer: `10`; retry-provenance: `1`.
+- Harness: `8`; scorer: `11`; retry-provenance: `1`.
 - Hypothesis-review protocol: `1`; anonymization: `1`; citation-audit protocol: `1`; citation-audit method: `1`.
 - Generated setup version: `g1`. The scorer checks a setup's `fixture_version` against the key's identifier-shaped version; an absent or malformed value cannot match a valid key version.
 - D-2 and D-3 are accepted. D-4 is accepted with the rules in `decision-log.md`.
@@ -183,6 +183,10 @@ python -m evaluation.run_eval --resume-from "$SENTRA_RUN_RECORDS_DIR/sweep-id-fr
 
 Resume from the newest file. Resuming works for development scenarios only, whatever `--phase` says. It runs attempts never started, stopped by quota or cut off before finishing, and nothing that already has a result. Repeat until nothing is left. A file that has already been resumed is refused, so keep every sweep file in the same records directory. Do not use `retry_failed.py` for quota stops, or the same attempt could run twice.
 
+A 429 record names the quota Google reported, when it reports one, under the investigation's `llm_error` entry. Read it before running again.
+
+Sweeps collected before harness 8 are a separately labeled set (D-11). Start the baseline as a new sweep. Resume refuses a sweep recorded under a different configuration, and scoring refuses records files whose configurations differ. Score an older set on its own and label it.
+
 ## Human review and final scoring
 
 The baseline is one sweep file for each day of collection. Set `BASELINE_RECORD` to the exact path printed by the first, and pass every baseline file after `--records` in each scoring command. The first scoring pass creates full hypothesis-review and citation-audit packets; pending reviews keep dependent figures withheld.
@@ -224,4 +228,4 @@ Preserve the original records, packets, ledger and all scorer outputs. Verify th
 
 ## What remains a coordinator freeze decision
 
-Record the exact model ID and settings; prompt/tool hashes; the rubric tag; fixture and key versions; runtime and dependency revisions; scorer 10, harness 7, retry provenance 1, review/audit/anonymization versions; reviewer assignment and blinding procedure; the free tier call budget; pilot treatment; seed/order/timeout and stop/rerun policy; and private storage locations and access controls. A valid dry-run or a proposed decision entry is not collection authorization.
+Record the exact model ID and settings; prompt/tool hashes; the rubric tag; fixture and key versions; runtime and dependency revisions; scorer 11, harness 8, retry provenance 1, review/audit/anonymization versions; reviewer assignment and blinding procedure; the free tier call budget; pilot treatment; seed/order/timeout and stop/rerun policy; and private storage locations and access controls. A valid dry-run or a proposed decision entry is not collection authorization.
