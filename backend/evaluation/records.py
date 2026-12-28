@@ -113,6 +113,14 @@ def parse_records(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+def all_configured_as(records: list[dict[str, Any]], config: Any) -> bool:
+    """Whether the sweep and every attempt in it were recorded under exactly this configuration. A record
+    without one never matches, not even another record without one."""
+    if not isinstance(config, dict) or not config:
+        return False
+    return all(r.get("config") == config for r in records if r.get("type") in ("sweep_started", "attempt_started"))
+
+
 def failed_attempts(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Attempts in a sweep's records that did not complete and have no completed rerun yet in the same records."""
     started = {r["attempt_id"]: r for r in records if r["type"] == "attempt_started"}
