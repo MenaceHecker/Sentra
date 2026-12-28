@@ -461,7 +461,7 @@ def run_investigation(
                     **_provenance(settings, invocation_id),
                 },
             )
-            quota = {"kind": "quota"} if isinstance(exc, QuotaRejected) else {}
+            quota = {"kind": "quota", "quota": exc.quota} if isinstance(exc, QuotaRejected) else {}
             write_audit(db, incident_id, "system", "llm_error", {"message": str(exc), "iteration": iterations, **quota})
             incident.status = "investigating"  # leave open for retry
             db.commit()
