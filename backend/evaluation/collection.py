@@ -50,10 +50,10 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from evaluation.intake import intake_for
-from evaluation.records import VERSION_TAG, RecordWriter, failed_attempts  # noqa: F401
+from evaluation.records import VERSION_TAG, RecordWriter, all_configured_as, failed_attempts  # noqa: F401
 from evaluation.selection import PlannedAttempt
 
-HARNESS_VERSION = "7"
+HARNESS_VERSION = "8"
 RETRY_PROVENANCE_VERSION = 1
 BASELINE_TICKS = 60
 FAULT_TICKS = 30
@@ -565,6 +565,12 @@ def run_config() -> dict[str, Any]:
         "fault_ticks": FAULT_TICKS,
         "tick_seconds": TICK_SECONDS,
     }
+
+
+def ran_under_current_config(records: list[dict[str, Any]]) -> bool:
+    """Whether an earlier sweep can be continued or rerun now without mixing configurations."""
+    # Through JSON and back, so it compares the way the records were written.
+    return all_configured_as(records, json.loads(json.dumps(run_config())))
 
 
 # ---------------------------------------------------------------------------

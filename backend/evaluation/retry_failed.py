@@ -82,6 +82,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SelectionError:
         print("REFUSED: a rerun may only name development scenarios in phase 1")
         return 2
+    # Imported after selection, so a refused id never loads the backend.
+    from evaluation.collection import ran_under_current_config
+
+    if not ran_under_current_config(records):
+        print("REFUSED: that sweep ran under a different configuration, start a new sweep")
+        return 2
     if args.dry_run:
         for item in failed:
             print(f"would rerun {item['scenario_id']} #{item['repeat']} (was {item['status']})")

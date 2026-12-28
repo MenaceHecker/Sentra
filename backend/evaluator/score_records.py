@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from evaluation.records import VERSION_TAG, RecordError, parse_records
+from evaluation.records import VERSION_TAG, RecordError, all_configured_as, parse_records
 
 from evaluator import score_audit as audit
 from evaluator import score_citations as cites
@@ -26,7 +26,7 @@ from evaluator import score_review as review
 from evaluator import score_text as text_rules
 from evaluator.schemas import AnswerKey
 
-SCORER_VERSION = "10"
+SCORER_VERSION = "11"
 METHOD_DOC = Path(__file__).resolve().parent.parent.parent / "docs" / "benchmark-method.md"
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 LIMIT_KINDS = {"budget_exhausted", "iteration_limit"}
@@ -96,6 +96,9 @@ def load_sweeps(paths: list[Path], manifest: dict[str, Any]) -> Loaded:
             raise _fail(f"records file {number}: unreadable or corrupt")
         file_info = _check_file(number, path, records, manifest, seen_sweeps, splits)
         file_info["sha256"], file_info["bytes"] = digest(data), len(data)
+        # Records made under different settings are not comparable, so they are never totalled together (D-10).
+        if not all_configured_as(records, loaded.files[0]["config"] if loaded.files else file_info["config"]):
+            raise _fail(f"records file {number}: a sweep or attempt has a missing or different configuration")
         loaded.files.append(file_info)
         started: dict[str, dict[str, Any]] = {}
         finished: dict[str, dict[str, Any]] = {}

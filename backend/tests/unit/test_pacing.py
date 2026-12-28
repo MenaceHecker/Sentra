@@ -16,7 +16,7 @@ from app.agent import pacing, provider
 from app.agent.orchestrator import ErrorEvent, HypothesisEvent, PacingEvent, run_investigation
 from app.agent.provider import ProviderResponse, QuotaExhausted, QuotaRejected
 from app.config import get_settings
-from evaluation.collection import GuardedHttp, Harness, run_sweep
+from evaluation.collection import GuardedHttp, Harness, run_config, run_sweep
 from evaluation.records import RecordError, read_records, unfinished_slots
 from google import genai
 from google.genai import errors
@@ -144,6 +144,101 @@ def test_failed_requests_count_and_a_429_is_a_quota_failure_sent_once(clock: Clo
     assert len(sdk[1]) == 2 and pacing.remaining_today() == 498
 
 
+def test_a_429_keeps_the_quota_it_named_and_nothing_else(clock: Clock, sdk: list[Any]) -> None:
+    violation = {
+        "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+        "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+        "quotaValue": "500",
+        "quotaDimensions": {"model": "gemini-3.5-flash-lite", "project": "private-project"},
+        "description": "private text",
+    }
+    details = [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [violation]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "31s"},
+        {"@type": "type.googleapis.com/google.rpc.Help", "violations": [violation], "retryDelay": "9s"},
+    ]
+    sdk[0] = errors.ClientError(429, {"error": {"code": 429, "message": "private text", "details": details}})
+
+    with pytest.raises(QuotaRejected) as caught:
+        provider.call_gemini([{"role": "user", "content": "hello"}], [])
+
+    assert caught.value.quota == {
+        "violations": [
+            {
+                "quota_id": violation["quotaId"],
+                "quota_metric": violation["quotaMetric"],
+                "quota_value": "500",
+                "model": "gemini-3.5-flash-lite",
+            }
+        ],
+        "retry_delay": "31s",
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        "text",
+        {"error": "text"},
+        {"error": {"details": "text"}},
+        {"error": {"details": ["text", {"violations": "text", "retryDelay": "a b"}]}},
+    ],
+)
+def test_an_unexpected_429_body_records_no_quota(body: Any) -> None:
+    assert provider._quota_details(body) == {"violations": [], "retry_delay": None}
+
+
+def test_the_command_refuses_to_resume_a_sweep_from_another_configuration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from evaluation import run_eval
+
+    start = {"type": "sweep_started", "sweep_id": "one", "seq": 1, "config": {"harness_version": "7"}}
+    start["plan"] = [{"scenario_id": "checkout-500s", "repeat": 1}]
+    path = tmp_path / "sweep-one.jsonl"
+    path.write_text(json.dumps(start) + "\n")
+
+    assert run_eval.main(["--resume-from", str(path), "--records-dir", str(tmp_path)]) == 2
+    assert "different configuration" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("where", ["sweep_started", "attempt_started"])
+def test_a_rerun_from_another_configuration_is_refused_before_collection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str
+) -> None:
+    from evaluation import retry_failed
+
+    slot = {"scenario_id": "checkout-500s", "repeat": 1}
+    records = [
+        {"type": "sweep_started", "sweep_id": "one", "config": run_config(), "plan": [slot]},
+        {"type": "attempt_started", "sweep_id": "one", "config": run_config(), "attempt_id": "a", **slot},
+    ]
+    next(r for r in records if r["type"] == where)["config"] = run_config() | {"harness_version": "7"}
+    path = tmp_path / "sweep-one.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+    args = ["--from-records", str(path), "--scenarios", "checkout-500s", "--records-dir", str(tmp_path)]
+    assert retry_failed.main(args) == 2
+    assert "different configuration" in capsys.readouterr().out
+    assert list(tmp_path.glob("sweep-*.jsonl")) == [path]
+
+
+@pytest.mark.parametrize(
+    "value", ["AIzaSyD4-fake_Key0123456789", "projects/private-project", "private-project", "sk-ant-abc123"]
+)
+def test_an_identifier_shaped_value_in_the_wrong_format_is_dropped(value: str) -> None:
+    violation = dict.fromkeys(("quotaId", "quotaMetric", "quotaValue"), value) | {"quotaDimensions": {"model": value}}
+    details = [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [violation]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": value},
+    ]
+
+    quota = provider._quota_details({"error": {"details": details}})
+
+    assert quota["retry_delay"] is None and set(quota["violations"][0].values()) == {None}
+
+
 def test_a_spent_day_is_refused_before_anything_is_sent(clock: Clock, sdk: list[Any]) -> None:
     use(500)
 
@@ -192,13 +287,15 @@ def test_a_wait_is_announced_recorded_and_left_out_of_the_call_time(
 def test_a_429_in_an_investigation_is_classified_as_quota(
     db_session: Session, incident: Any, monkeypatch: pytest.MonkeyPatch, gemini: None
 ) -> None:
-    calls = scripted(monkeypatch, [QuotaRejected("429")])
+    quota = {"violations": [{"quota_id": "PerMinute"}], "retry_delay": "31s"}
+    calls = scripted(monkeypatch, [QuotaRejected("429", quota)])
 
     list(run_investigation(db_session, incident))
 
     (attempt,) = audit(db_session, incident.id, "llm_attempt")
     assert (attempt["counted"], attempt["outcome"], attempt["error_kind"]) == (True, "api_error", "quota")
-    assert audit(db_session, incident.id, "llm_error")[0]["kind"] == "quota" and len(calls) == 1
+    (error,) = audit(db_session, incident.id, "llm_error")
+    assert (error["kind"], error["quota"], len(calls)) == ("quota", quota, 1)
 
 
 def test_announced_waits_are_outside_the_stream_timeout_and_its_timings() -> None:
@@ -296,7 +393,7 @@ def test_the_command_refuses_a_second_resume_of_the_same_file(
     from evaluation import run_eval
 
     plan = [{"scenario_id": "checkout-500s", "repeat": 1}]
-    first = {"type": "sweep_started", "sweep_id": "one", "plan": plan}
+    first = {"type": "sweep_started", "sweep_id": "one", "plan": plan, "config": run_config()}
     (tmp_path / "sweep-one.jsonl").write_text(json.dumps(first) + "\n")
     (tmp_path / "sweep-two.jsonl").write_text(json.dumps(first | {"sweep_id": "two", "resumed_from": "one"}) + "\n")
 

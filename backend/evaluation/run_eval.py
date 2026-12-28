@@ -77,6 +77,11 @@ def _resume_plan(path: str) -> tuple[list[PlannedAttempt], dict[int, dict[str, s
     if not names:
         return [], {}, 0, sweep_id
     selected, version = select_attempts(names, repeats=1, phase=1)
+    # Imported after selection, so a refused id never loads the backend.
+    from evaluation.collection import ran_under_current_config
+
+    if not ran_under_current_config(records):
+        raise SelectionError("that sweep ran under a different configuration, start a new sweep")
     scenarios = {a.scenario.scenario_id: a.scenario for a in selected}
     plan = [PlannedAttempt(scenarios[scenario], repeat) for scenario, repeat, _ in slots]
     return plan, {i: link for i, (_, _, link) in enumerate(slots) if link}, version, sweep_id

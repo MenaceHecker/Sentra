@@ -130,6 +130,43 @@ def test_a_held_back_or_unknown_scenario_in_the_records_is_refused(tmp_path: Pat
             sr.load_sweeps([path], MANIFEST)
 
 
+@pytest.mark.parametrize("config", [None, {}, "harness 8"])
+def test_records_that_state_no_configuration_are_refused(tmp_path: Path, config: Any) -> None:
+    start, end = good_attempt(1)
+    path = write_sweep(tmp_path, "s1", [(start | {"config": config}, end)])
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    lines[0]["config"] = config
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    with pytest.raises(sr.ScoreError, match="missing or different configuration"):
+        sr.load_sweeps([path], MANIFEST)
+
+
+def test_records_files_from_different_configurations_are_refused(tmp_path: Path) -> None:
+    old = write_sweep(tmp_path / "a", "s1", [good_attempt(1)])
+    new = write_sweep(tmp_path / "b", "s2", [good_attempt(2, "payments-timeout")])
+    sr.load_sweeps([old, new], MANIFEST)
+
+    lines = [json.loads(line) for line in new.read_text().splitlines()]
+    lines[0]["config"] = {"harness_version": "8"}
+    new.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    with pytest.raises(sr.ScoreError, match="different configuration"):
+        sr.load_sweeps([old, new], MANIFEST)
+    # The same records are accepted on their own only while every attempt agrees with its sweep.
+    with pytest.raises(sr.ScoreError, match="different configuration"):
+        sr.load_sweeps([new], MANIFEST)
+
+
+@pytest.mark.parametrize("config", [{"harness_version": "8"}, None])
+def test_an_attempt_that_differs_from_its_sweep_is_refused(tmp_path: Path, config: Any) -> None:
+    start, end = good_attempt(1)
+    path = write_sweep(tmp_path, "s1", [(start | {"config": config}, end)])
+
+    with pytest.raises(sr.ScoreError, match="different configuration"):
+        sr.load_sweeps([path], MANIFEST)
+
+
 def test_duplicate_attempts_across_files_and_orphan_finishes_are_refused(tmp_path: Path) -> None:
     a = write_sweep(tmp_path / "a", "s1", [good_attempt(1)])
     b = write_sweep(tmp_path / "b", "s2", [good_attempt(1)])

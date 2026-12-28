@@ -248,7 +248,7 @@ def started(
         "kind": kind_of(scenario_id),
         "repeat": repeat,
         "rerun_of": rerun_of,
-        "config": {"anthropic_model": "model-x", "harness_version": "1"},
+        "config": {"harness_version": "1"},
     }
 
 
